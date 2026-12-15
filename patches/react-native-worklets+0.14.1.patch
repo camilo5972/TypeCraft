@@ -1,0 +1,13 @@
+diff --git a/node_modules/react-native-worklets/plugin/index.js b/node_modules/react-native-worklets/plugin/index.js
+index c891d6f..d4abd5d 100644
+--- a/node_modules/react-native-worklets/plugin/index.js
++++ b/node_modules/react-native-worklets/plugin/index.js
+@@ -1057,7 +1057,7 @@ var require_imports = __commonJS({
+       });
+     }
+     function isImport(binding) {
+-      return binding.kind === "module" && binding.constant && (binding.path.isImportSpecifier() || binding.path.isImportDefaultSpecifier()) && binding.path.parentPath.isImportDeclaration();
++      return binding.kind === "module" && (binding.path.isImportSpecifier() || binding.path.isImportDefaultSpecifier()) && binding.path.parentPath.isImportDeclaration();
+     }
+     function isImportRelative(imported) {
+       return imported.path.parentPath.node.source.value.startsWith(".");

@@ -1,0 +1,495 @@
+import { buildAtlas, TILE, ATLAS_HEIGHT } from './renderer/atlas.ts';
+import type { Frame, Surface } from '@typegpu/kit';
+import { d, std, tgpu, type TgpuBuffer, type TgpuRoot, type VertexFlag } from 'typegpu';
+import { mat4 } from 'wgpu-matrix';
+import { CHUNK_SIZE, type PlayerPose, type PersistedChunkEdits } from './domain/blocks.ts';
+import type { ChunkEditSnapshot } from './domain/terrain.ts';
+import { VoxelWorld } from './domain/terrain.ts';
+import { GameSimulation } from './game/simulation.ts';
+import {
+  buildTerrainMesh,
+  generateTerrainMesh,
+  TERRAIN_RENDER_RADIUS,
+  type TerrainMeshData,
+} from './renderer/terrainMesh.ts';
+
+export interface SceneOptions {
+  worldId: string;
+  seed: number;
+  hasStarted: boolean;
+  chunks: readonly PersistedChunkEdits[];
+  player: PlayerPose;
+  onTerrainReady: () => void;
+  onChunkEdits: (snapshot: ChunkEditSnapshot) => void;
+}
+
+const Vertex = d.unstruct({
+  positionTile: d.uint16x4,
+  normalOcclusion: d.snorm8x4,
+  texcoord: d.unorm8x4,
+});
+
+export async function createScene(root: TgpuRoot, surface: Surface, options: SceneOptions) {
+  const world = new VoxelWorld(options.worldId, options.seed, options.chunks);
+  const game = new GameSimulation(world, options.hasStarted ? options.player : undefined);
+  let centerChunkX = Math.floor(game.pose.x / 16);
+  let centerChunkZ = Math.floor(game.pose.z / 16);
+
+  const vertexLayout = tgpu.vertexLayout(d.disarrayOf(Vertex));
+  const viewProjection = root.createUniform(d.mat4x4f);
+  const atlas = root
+    .createTexture({ size: [TILE, ATLAS_HEIGHT], format: 'rgba8unorm' })
+    .$usage('sampled');
+  atlas.write(buildAtlas());
+  const tiles = atlas.createView(d.texture2d(d.f32));
+  const vertex = tgpu.vertexFn({
+    in: {
+      positionTile: d.vec4u,
+      normalOcclusion: d.vec4f,
+      texcoord: d.vec4f,
+    },
+    out: {
+      position: d.builtin.position,
+      tint: d.vec3f,
+      uv: d.vec2f,
+      depth: d.f32,
+    },
+  })(({ positionTile, normalOcclusion, texcoord }) => {
+    'use gpu';
+    const position = d.vec3f(positionTile.xyz);
+    const material = d.f32(positionTile.w);
+    const normal = normalOcclusion.xyz;
+    const uv = texcoord.xy;
+    const clip = viewProjection.$ * d.vec4f(position, 1);
+    // The length of the packed normal carries corner occlusion.
+    const ambient = std.length(normal);
+    const sun = std.max(std.dot(normal, d.vec3f(-0.46, 0.82, 0.34)), 0);
+    const tint = d.vec3f(0.62, 0.68, 0.77) * ambient + d.vec3f(0.51, 0.42, 0.29) * sun;
+    return {
+      position: clip,
+      tint,
+      uv: d.vec2f(0.001 + uv.x * 0.998, material - 0.999 + uv.y * 0.998),
+      depth: clip.w,
+    };
+  });
+
+  const fragment = tgpu.fragmentFn({
+    in: { tint: d.vec3f, uv: d.vec2f, depth: d.f32 },
+    out: d.vec4f,
+  })(({ tint, uv, depth }) => {
+    'use gpu';
+    const pixel = std.textureLoad(tiles.$, d.vec2i(uv * 16), 0);
+    if (pixel.a < 0.5) {
+      std.discard();
+    }
+    const mist = std.smoothstep(13, 39, depth);
+    return d.vec4f(std.mix(pixel.rgb * tint, d.vec3f(0.61, 0.81, 0.96), mist), 1);
+  });
+
+  const pipeline = root.createRenderPipeline({
+    vertex,
+    fragment,
+    attribs: { ...vertexLayout.attrib },
+    targets: { format: surface.format },
+    depthStencil: {
+      format: 'depth24plus',
+      depthWriteEnabled: true,
+      depthCompare: 'less',
+    },
+    primitive: { cullMode: 'back' },
+  });
+
+  const view = mat4.create();
+  const projection = mat4.create();
+  const viewProjectionArray = mat4.create();
+  const eye = new Float32Array(3);
+  const target = new Float32Array(3);
+  const up = new Float32Array([0, 1, 0]);
+  let depthTexture: GPUTexture | undefined;
+  let depthView: GPUTextureView | undefined;
+  let depthWidth = 0;
+  let depthHeight = 0;
+  type VertexArray = ReturnType<typeof vertexLayout.schemaForCount>;
+  let vertexCount = 0;
+
+  const visibleChunks = new Map<string, TerrainMeshData>();
+  const nearbyChunks = new Map<string, TerrainMeshData>();
+  const chunkBuffers = new Map<
+    string,
+    {
+      buffer: TgpuBuffer<VertexArray> & VertexFlag;
+      capacity: number;
+      vertexCount: number;
+      mesh: TerrainMeshData;
+    }
+  >();
+  const dirtyMeshKeys = new Set<string>();
+  const chunkPositions = new Map<string, { x: number; z: number }>();
+  let prefetchQueue: string[] = [];
+  let prefetchJob: { key: string; generator: ReturnType<typeof generateTerrainMesh> } | undefined;
+
+  function chunkPosition(key: string) {
+    let position = chunkPositions.get(key);
+    if (position) return position;
+
+    const separator = key.indexOf(',');
+    position = {
+      x: Number(key.slice(0, separator)),
+      z: Number(key.slice(separator + 1)),
+    };
+    chunkPositions.set(key, position);
+    return position;
+  }
+
+  function chunkIntersectsCamera(key: string, directionX: number, directionZ: number) {
+    const horizontalLength = Math.hypot(directionX, directionZ);
+    if (horizontalLength < 0.0001) return true;
+
+    const forwardX = directionX / horizontalLength;
+    const forwardZ = directionZ / horizontalLength;
+    const rightX = -forwardZ;
+    const rightZ = forwardX;
+    const position = chunkPosition(key);
+    const dx = (position.x + 0.5) * CHUNK_SIZE - game.pose.x;
+    const dz = (position.z + 0.5) * CHUNK_SIZE - game.pose.z;
+    const forward = dx * forwardX + dz * forwardZ;
+    const lateral = dx * rightX + dz * rightZ;
+    const halfExtent = (CHUNK_SIZE / 2) * (Math.abs(forwardX) + Math.abs(forwardZ));
+    const farthestForward = forward + halfExtent;
+
+    if (farthestForward <= 0) return false;
+    return Math.abs(lateral) <= farthestForward * 1.5 + halfExtent;
+  }
+
+  function desiredChunkKeys(radius = TERRAIN_RENDER_RADIUS) {
+    const keys = new Set<string>();
+    for (let z = centerChunkZ - radius; z <= centerChunkZ + radius; z += 1) {
+      for (let x = centerChunkX - radius; x <= centerChunkX + radius; x += 1) {
+        if (x >= 0 && x < 16 && z >= 0 && z < 16) keys.add(`${x},${z}`);
+      }
+    }
+    return keys;
+  }
+
+  function movementDirection() {
+    const inputX = game.input.x;
+    const inputForward = game.input.forward;
+    const sin = Math.sin(game.pose.yaw);
+    const cos = Math.cos(game.pose.yaw);
+    let directionX = inputX * cos + inputForward * sin;
+    let directionZ = inputX * sin - inputForward * cos;
+    if (Math.hypot(directionX, directionZ) < 0.1) {
+      directionX = Math.sin(game.pose.yaw);
+      directionZ = -Math.cos(game.pose.yaw);
+    }
+    const magnitude = Math.hypot(directionX, directionZ) || 1;
+    return { x: directionX / magnitude, z: directionZ / magnitude };
+  }
+
+  function warmChunkKeys() {
+    const visible = desiredChunkKeys();
+    const outer = desiredChunkKeys(TERRAIN_RENDER_RADIUS + 1);
+    const direction = movementDirection();
+    const candidates = [...outer]
+      .filter((key) => !visible.has(key))
+      .map((key) => {
+        const [x, z] = key.split(',').map(Number);
+        const score = (x - centerChunkX) * direction.x + (z - centerChunkZ) * direction.z;
+        return { key, score };
+      })
+      .filter(({ score }) => score >= TERRAIN_RENDER_RADIUS + 0.5);
+    // Hermes on the supported iOS runtime does not provide Array#toSorted.
+    // oxlint-disable-next-line unicorn/no-array-sort -- This array is newly allocated here.
+    candidates.sort((left, right) => right.score - left.score);
+    return new Set(candidates.slice(0, 5).map(({ key }) => key));
+  }
+
+  function releaseChunkBuffer(key: string) {
+    chunkBuffers.get(key)?.buffer.destroy();
+    chunkBuffers.delete(key);
+  }
+
+  function uploadChunkMesh(key: string, mesh: TerrainMeshData) {
+    if (!mesh.vertexCount) {
+      releaseChunkBuffer(key);
+      return;
+    }
+
+    let gpuMesh = chunkBuffers.get(key);
+    let shouldUpload = false;
+    if (!gpuMesh || gpuMesh.capacity < mesh.vertexCount) {
+      releaseChunkBuffer(key);
+      const capacity = Math.ceil(mesh.vertexCount / 512) * 512;
+      gpuMesh = {
+        buffer: root.createBuffer(vertexLayout.schemaForCount(capacity)).$usage('vertex'),
+        capacity,
+        vertexCount: mesh.vertexCount,
+        mesh,
+      };
+      chunkBuffers.set(key, gpuMesh);
+      shouldUpload = true;
+    } else if (gpuMesh.mesh !== mesh) {
+      gpuMesh.vertexCount = mesh.vertexCount;
+      gpuMesh.mesh = mesh;
+      shouldUpload = true;
+    }
+
+    if (shouldUpload) root.device.queue.writeBuffer(gpuMesh.buffer.buffer, 0, mesh.vertices);
+  }
+
+  function refreshPrefetchQueue() {
+    const visible = desiredChunkKeys();
+    const outer = desiredChunkKeys(TERRAIN_RENDER_RADIUS + 1);
+    for (const key of nearbyChunks.keys()) {
+      if (!outer.has(key) || visible.has(key)) {
+        nearbyChunks.delete(key);
+        if (!visibleChunks.has(key)) releaseChunkBuffer(key);
+      }
+    }
+    const direction = movementDirection();
+    const candidates = [...outer].filter(
+      (key) =>
+        key !== prefetchJob?.key &&
+        (dirtyMeshKeys.has(key) || (!visibleChunks.has(key) && !nearbyChunks.has(key))),
+    );
+    const prioritizedCandidates = candidates.map((key) => {
+      const [x, z] = key.split(',').map(Number);
+      const dx = x - centerChunkX;
+      const dz = z - centerChunkZ;
+      return {
+        key,
+        score:
+          (visible.has(key) ? 1000 : 0) +
+          (dirtyMeshKeys.has(key) ? 100 : 0) +
+          dx * direction.x +
+          dz * direction.z,
+      };
+    });
+    // Hermes on the supported iOS runtime does not provide Array#toSorted.
+    prefetchQueue = prioritizedCandidates
+      // oxlint-disable-next-line unicorn/no-array-sort -- This array is newly allocated here.
+      .sort((left, right) => right.score - left.score)
+      .map(({ key }) => key);
+  }
+
+  function prefetchNearbyChunks(budgetMs: number) {
+    // Bound mesh work per frame so chunk generation leaves the scene worker time to render.
+    const deadline = performance.now() + budgetMs;
+    let visibleMeshesChanged = false;
+    while (performance.now() < deadline) {
+      if (!prefetchJob) {
+        const key = prefetchQueue.shift();
+        if (!key) break;
+        const [chunkX, chunkZ] = key.split(',').map(Number);
+        prefetchJob = {
+          key,
+          generator: generateTerrainMesh(world, chunkX, chunkZ),
+        };
+      }
+      const job = prefetchJob;
+      const result = job.generator.next();
+      if (result.done) {
+        const visible = desiredChunkKeys();
+        const outer = desiredChunkKeys(TERRAIN_RENDER_RADIUS + 1);
+        if (outer.has(job.key)) {
+          if (visible.has(job.key)) {
+            visibleChunks.set(job.key, result.value);
+            visibleMeshesChanged = true;
+          } else {
+            nearbyChunks.set(job.key, result.value);
+            if (warmChunkKeys().has(job.key)) uploadChunkMesh(job.key, result.value);
+          }
+          dirtyMeshKeys.delete(job.key);
+        } else {
+          releaseChunkBuffer(job.key);
+        }
+        prefetchJob = undefined;
+        // The queue already contains each pending chunk once. Rebuild only on edits or travel.
+        if (starting && visibleChunks.size === initialCount) break;
+      }
+    }
+    if (visibleMeshesChanged) uploadVisibleTerrain();
+  }
+
+  function uploadVisibleTerrain() {
+    vertexCount = 0;
+    for (const [key, mesh] of visibleChunks) {
+      vertexCount += mesh.vertexCount;
+      uploadChunkMesh(key, mesh);
+    }
+  }
+
+  function rebuildVisibleChunks() {
+    const desired = desiredChunkKeys();
+    const outer = desiredChunkKeys(TERRAIN_RENDER_RADIUS + 1);
+    const warm = warmChunkKeys();
+    const keepGpuBuffers = new Set([...desired, ...warm]);
+
+    for (const key of visibleChunks.keys()) {
+      if (desired.has(key)) continue;
+      const mesh = visibleChunks.get(key);
+      if (mesh && outer.has(key) && !dirtyMeshKeys.has(key)) {
+        nearbyChunks.set(key, mesh);
+      }
+      visibleChunks.delete(key);
+    }
+
+    for (const key of desired) {
+      if (visibleChunks.has(key)) continue;
+      const cached = nearbyChunks.get(key);
+      if (cached && !dirtyMeshKeys.has(key)) {
+        visibleChunks.set(key, cached);
+        nearbyChunks.delete(key);
+      } else {
+        nearbyChunks.delete(key);
+      }
+    }
+
+    for (const key of chunkBuffers.keys()) {
+      if (!keepGpuBuffers.has(key)) releaseChunkBuffer(key);
+    }
+    refreshPrefetchQueue();
+    uploadVisibleTerrain();
+  }
+
+  function rebuildChangedChunks(edits: ReturnType<GameSimulation['tick']>['edits']) {
+    const affected = new Set<string>();
+    for (const { x, z } of edits) {
+      for (
+        let cx = Math.floor((x - 1) / CHUNK_SIZE);
+        cx <= Math.floor((x + 1) / CHUNK_SIZE);
+        cx++
+      ) {
+        for (
+          let cz = Math.floor((z - 1) / CHUNK_SIZE);
+          cz <= Math.floor((z + 1) / CHUNK_SIZE);
+          cz++
+        ) {
+          affected.add(`${cx},${cz}`);
+        }
+      }
+    }
+    for (const key of affected) {
+      if (prefetchJob?.key === key) prefetchJob = undefined;
+      const mesh = visibleChunks.get(key);
+      if (mesh) {
+        const { x, z } = chunkPosition(key);
+        const updated = buildTerrainMesh(world, x, z, mesh, edits);
+        visibleChunks.set(key, updated);
+        vertexCount += updated.vertexCount - mesh.vertexCount;
+        uploadChunkMesh(key, updated);
+      } else {
+        nearbyChunks.delete(key);
+        releaseChunkBuffer(key);
+        dirtyMeshKeys.add(key);
+      }
+    }
+    if (dirtyMeshKeys.size) refreshPrefetchQueue();
+  }
+
+  function updateCamera(aspect: number) {
+    const direction = game.direction();
+    eye[0] = game.pose.x;
+    eye[1] = game.pose.y + 1.62;
+    eye[2] = game.pose.z;
+    target[0] = eye[0] + direction.x;
+    target[1] = eye[1] + direction.y;
+    target[2] = eye[2] + direction.z;
+    mat4.lookAt(eye, target, up, view);
+    mat4.perspective(Math.PI / 3, aspect, 0.08, 220, projection);
+    mat4.multiply(projection, view, viewProjectionArray);
+    viewProjection.write(viewProjectionArray);
+    return direction;
+  }
+
+  function ensureDepthTexture(width: number, height: number) {
+    if (width <= 0 || height <= 0) return;
+    if (depthTexture && depthWidth === width && depthHeight === height) return;
+    depthTexture?.destroy();
+    depthTexture = root.device.createTexture({
+      size: [width, height],
+      format: 'depth24plus',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    depthView = depthTexture.createView();
+    depthWidth = width;
+    depthHeight = height;
+  }
+
+  const initialCount = desiredChunkKeys().size;
+  let starting = true;
+  rebuildVisibleChunks();
+
+  return {
+    game,
+    frame(frame: Frame) {
+      if (starting) {
+        prefetchNearbyChunks(10);
+        if (visibleChunks.size < initialCount) return;
+      }
+      const changes = game.tick(starting ? 0 : frame.dt);
+      if (changes.chunks.length > 0) {
+        for (const dirty of changes.chunks) {
+          const [chunkX, chunkZ] = dirty.split(',').map(Number);
+          const snapshot = world.exportChunk(chunkX, chunkZ);
+          options.onChunkEdits(snapshot);
+        }
+        rebuildChangedChunks(changes.edits);
+      }
+
+      const nextChunkX = Math.floor(game.pose.x / 16);
+      const nextChunkZ = Math.floor(game.pose.z / 16);
+      if (nextChunkX !== centerChunkX || nextChunkZ !== centerChunkZ) {
+        centerChunkX = nextChunkX;
+        centerChunkZ = nextChunkZ;
+        rebuildVisibleChunks();
+      }
+      if (!starting) prefetchNearbyChunks(1.25);
+
+      const colorView = surface.view(frame);
+      const width = surface.width;
+      const height = surface.height;
+      if (width <= 0 || height <= 0) return;
+      ensureDepthTexture(width, height);
+      if (!depthView) return;
+      const cameraDirection = updateCamera(width / height);
+
+      const pass = frame.encoder.beginRenderPass({
+        colorAttachments: {
+          view: colorView,
+          clearValue: { r: 0.61, g: 0.81, b: 0.96, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+        depthStencilAttachment: {
+          view: depthView,
+          depthClearValue: 1,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+      if (vertexCount > 0) {
+        for (const [key, mesh] of visibleChunks) {
+          if (!chunkIntersectsCamera(key, cameraDirection.x, cameraDirection.z)) continue;
+          const gpuMesh = chunkBuffers.get(key);
+          if (gpuMesh && mesh.vertexCount > 0) {
+            pipeline.with(vertexLayout, gpuMesh.buffer).with(pass).draw(gpuMesh.vertexCount);
+          }
+        }
+      }
+      pass.end();
+      if (starting) {
+        frame.afterSubmit(() => {
+          starting = false;
+          options.onTerrainReady();
+        });
+      }
+    },
+    destroy() {
+      atlas.destroy();
+      for (const gpuMesh of chunkBuffers.values()) gpuMesh.buffer.destroy();
+      depthTexture?.destroy();
+      depthView = undefined;
+    },
+  };
+}

@@ -1,0 +1,32 @@
+{
+  "expo": {
+    "name": "TypeCraft",
+    "slug": "react-native-typegpu-minecraft",
+    "version": "0.1.0",
+    "orientation": "landscape",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.typegpu.minecraft"
+    },
+    "android": {
+      "package": "dev.typegpu.minecraft",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/typecraft-icon.png",
+        "backgroundColor": "#003b35"
+      }
+    },
+    "plugins": [
+      "react-native-webgpu",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#10191e",
+          "image": "./assets/launch-cabin.png",
+          "imageWidth": 156,
+          "resizeMode": "contain"
+        }
+      ]
+    ],
+    "icon": "./assets/typecraft-icon.png"
+  }
+}
