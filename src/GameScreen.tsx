@@ -255,6 +255,14 @@ export function GameScreen({
     },
   });
 
+  const placeGesture = useTapGesture({
+    simultaneousWith: [moveGesture, lookGesture],
+    onBegin: () => {
+      'worklet';
+      send?.(placeBlock);
+    },
+  });
+
   const persistPlayer = useCallback(async () => {
     if (!scene) return;
     try {
@@ -422,15 +430,17 @@ export function GameScreen({
                   <Text style={styles.actionCaption}>JUMP</Text>
                 </View>
               </GestureDetector>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Place"
-                onPressIn={() => send?.(placeBlock)}
-                style={({ pressed }) => [styles.actionButton, pressed && styles.actionPressed]}
-              >
-                <Text style={styles.actionLabel}>▦</Text>
-                <Text style={styles.actionCaption}>PLACE</Text>
-              </Pressable>
+              <GestureDetector gesture={placeGesture}>
+                <View
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="Place"
+                  style={styles.actionButton}
+                >
+                  <Text style={styles.actionLabel}>▦</Text>
+                  <Text style={styles.actionCaption}>PLACE</Text>
+                </View>
+              </GestureDetector>
               <ControlButton
                 label="▧"
                 caption="BREAK"
