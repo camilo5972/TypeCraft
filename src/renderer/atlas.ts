@@ -1,10 +1,41 @@
+import { Block, isTorch } from '../domain/blocks.ts';
+
 // One 16px tile per material, followed by turf edges and end grain.
 export const TILE = 16;
 export const TURF = 9;
 export const RINGS = 10;
-export const ATLAS_HEIGHT = TILE * RINGS;
+export const TORCH_TILE = 11;
+export const WATER_TILE = 12;
+export const BRACKET_TILE = 13;
+export const LAVA_TILE = 14;
+export const CAVE_TILE = 15;
+export const WOOL_TILE = 16;
+const FACE_TILE = 17;
+const LEG_TILE = 18;
+export const GOLD_TILE = 19,
+  RED_TILE = 20,
+  EYE_TILE = 21;
+export const WOOD_TILE = 22,
+  PANE_TILE = 23;
+export const PINK_TILE = 24,
+  SNOUT_TILE = 25,
+  HOOF_TILE = 26;
+export const ATLAS_HEIGHT = TILE * HOOF_TILE;
+
+export function sheepTile(part: number, normalZ: number) {
+  if (part === 1 && normalZ === 1) return FACE_TILE;
+  if (part === 2 || part === 3 || part >= 5) return LEG_TILE;
+  return WOOL_TILE;
+}
 
 export function tileFor(block: number, vertical: number) {
+  if (block === Block.Pig) return PINK_TILE;
+  if (block >= Block.Fence) return WOOD_TILE;
+  if (block === Block.Sheep || block === Block.Chicken) return WOOL_TILE;
+  if (isTorch(block)) return TORCH_TILE;
+  if (block === Block.CaveRock) return CAVE_TILE;
+  if (block === Block.Lava) return LAVA_TILE;
+  if (block === Block.Water) return WATER_TILE;
   if (block === 1) return vertical > 0 ? 1 : vertical < 0 ? 2 : TURF;
   return block === 5 && vertical !== 0 ? RINGS : block;
 }
@@ -12,13 +43,25 @@ export function tileFor(block: number, vertical: number) {
 // Small repeating motifs keep the pixel clusters coherent across seams.
 const grain = [0, 3, 1, 5, 2, 6, 4, 1, 3, 0, 5, 4, 2, 1, 6, 3];
 function texel(tile: number, x: number, y: number) {
+  if (tile === WOOD_TILE) tile = Block.Planks;
+  if (tile === PANE_TILE) tile = Block.Glass;
   const fine = grain[(x * 5 + grain[y] * 3 + y) & 15];
   const patch = grain[((x >> 1) + grain[y >> 1] * 3) & 15];
   const shade = fine * 3 + patch * 4 - 20;
   let base = 0x905e40;
   let delta = shade;
   const fringe = 3 + (grain[x] % 3);
-  if (tile === 1 || (tile === TURF && y < fringe)) {
+  if (tile === GOLD_TILE) base = 0xffb537;
+  else if (tile === RED_TILE) base = 0xe53531;
+  else if (tile === PINK_TILE) {
+    base = patch === 0 ? 0xed8984 : 0xffa29b;
+    delta = shade * 0.48;
+  } else if (tile === SNOUT_TILE) {
+    base = 0xe96574;
+    delta = shade * 0.4;
+  } else if (tile === HOOF_TILE) base = 0x6b3842;
+  else if (tile === EYE_TILE) return 0x211b23;
+  else if (tile === 1 || (tile === TURF && y < fringe)) {
     base = patch < 2 ? 0x6fa53f : 0x87be48;
     if (tile === TURF) delta -= y * 5;
     if (fine === 6 && patch > 3) delta += 16;
@@ -52,6 +95,63 @@ function texel(tile: number, x: number, y: number) {
       return 0;
     base = x === 15 || y === 15 ? 0x67acbd : 0xd9fcff;
     delta = 0;
+  } else if (tile === TORCH_TILE) {
+    base =
+      y < 2
+        ? 0xfff8a1
+        : y < 4
+          ? 0xffad24
+          : y < 6
+            ? 0xf25a18
+            : y < 8
+              ? 0x432b25
+              : x < 6
+                ? 0xc18a48
+                : 0x88512b;
+    delta = fine * 3 - 8;
+  } else if (tile === BRACKET_TILE) {
+    const rim = x < 2 || x > 13 || y < 2 || y > 13;
+    base = rim ? 0x735342 : 0x382e31;
+    delta = fine * 2 - 6;
+  } else if (tile === WOOL_TILE) {
+    base = patch < 2 ? 0xdcd7cb : 0xfaf6ea;
+    delta = fine * 2 - 8;
+  } else if (tile === LEG_TILE) {
+    base = y < 11 ? 0x77574c : 0x342b31;
+  } else if (tile === FACE_TILE) {
+    base = y < 4 || x < 2 || x > 13 ? 0xfffaed : 0x624b46;
+    if (y >= 6 && y <= 8 && (x === 4 || x === 5 || x === 10 || x === 11)) base = 0xfff9d9;
+    if (y >= 11 && x >= 5 && x <= 10) base = 0xe99d91;
+    if (y === 12 && (x === 6 || x === 9)) base = 0x573535;
+    delta = fine - 3;
+  } else if (tile === CAVE_TILE) {
+    const seam = (y + (x >> 2) + grain[x >> 1]) & 7;
+    base = patch < 2 ? 0x343244 : patch < 5 ? 0x555069 : 0x686780;
+    if (seam === 0) base = fine > 4 ? 0x9285bf : 0x262638;
+    delta = fine * 4 - 12;
+  } else if (tile === LAVA_TILE) {
+    // Periodic ridges keep the molten seams continuous as the tile scrolls.
+    const angle = Math.PI / 8;
+    const heat =
+      Math.sin(x * angle * 2 + Math.cos(y * angle * 3)) +
+      Math.cos(y * angle * 2 + Math.sin(x * angle)) +
+      fine * 0.055;
+    const ridge = Math.abs(heat);
+    base =
+      ridge < 0.22
+        ? 0xffdc53
+        : ridge < 0.55
+          ? 0xff9420
+          : ridge < 1.1
+            ? 0xf14a0a
+            : ridge < 1.55
+              ? 0xaf260c
+              : 0x591c19;
+    delta = fine * 4 - 12;
+  } else if (tile === WATER_TILE) {
+    const ripple = (x + 3 * y) % 16;
+    base = y % 5 === 1 && ripple < 6 ? 0x7fe2ee : patch < 3 ? 0x2283bc : 0x269dcc;
+    delta = fine * 2 - 6;
   } else if (tile === RINGS) {
     const r = Math.max(Math.abs(x - 7.5), Math.abs(y - 7.5));
     base = r > 6 ? 0x75472d : r % 2 < 1 ? 0xb87a42 : 0xe1ae68;

@@ -7,6 +7,121 @@ import {
   type PersistedChunkEdits,
 } from './blocks.ts';
 
+export type WorldBase = 'hills' | 'dungeons';
+
+const DUNGEON_FLOOR = 24;
+const DUNGEON_ROOF = 36;
+const ROOM_SPACING = 24;
+
+// Each chamber has four exits. Both sides of an exit share the same tunnel curve.
+function dungeonClearance(seed: number, x: number, z: number) {
+  if (x < 2 || z < 2 || x >= WORLD_SIZE - 2 || z >= WORLD_SIZE - 2) return 0;
+  const rx = x - WORLD_SIZE / 2;
+  const rz = z - WORLD_SIZE / 2;
+  const roomX = Math.round(rx / ROOM_SPACING);
+  const roomZ = Math.round(rz / ROOM_SPACING);
+  const dx = rx - roomX * ROOM_SPACING;
+  const dz = rz - roomZ * ROOM_SPACING;
+  const ax = Math.abs(dx);
+  const az = Math.abs(dz);
+  const room = hash2(seed, roomX, roomZ);
+  const hall = (roomX === 0 && roomZ === 0) || room % 3 === 0;
+  if (hall && ax <= 7 && az <= 7) {
+    if (ax === 5 && az === 5) return 0;
+    return ax === 7 || az === 7 ? 5 : 7;
+  }
+  const rock = valueNoise(seed ^ 0x56d3, x / 4, z / 4);
+  const radius = 6 + (room % 4) + rock * 2;
+  if (dx * dx + dz * dz <= radius * radius) {
+    return Math.max(4, Math.round(9 - (ax + az) * 0.35 + rock * 2));
+  }
+  const bendX = Math.round(valueNoise(seed, x / 7, roomZ * 8) * 2);
+  const bendZ = Math.round(valueNoise(seed ^ 0x7351, roomX * 8, z / 7) * 2);
+  if (Math.abs(dz - bendX) <= 2 || Math.abs(dx - bendZ) <= 2) {
+    return rock > 0 ? 5 : 4;
+  }
+  return 0;
+}
+
+const COLUMN_HEIGHT = DUNGEON_ROOF - DUNGEON_FLOOR + 1;
+const chambers = ['lake', 'bridge', 'guardians', 'cave', 'cave'] as const;
+
+function chamberKind(x: number, z: number, hash: number) {
+  if (x === 0 && z === 0) return 'entry';
+  if (x === 0 && z === -1) return 'bridge';
+  if (x === 1 && z === 0) return 'lake';
+  if (x === -1 && z === 0) return 'guardians';
+  return chambers[hash % chambers.length];
+}
+
+// Two hooded stone guardians face the central aisle, each holding a torch.
+function guardian(column: Uint8Array, side: number, forward: number) {
+  const width = Math.abs(forward);
+  if (width > 2 || side < -2 || side > 1) return;
+  column[1] = Block.Stone;
+  if (side >= 0) {
+    if (width === 1) column.fill(Block.Stone, 2, 4);
+    if (width <= 1) column.fill(Block.Stone, 4, 7);
+    if (width === 2) column.fill(Block.CaveRock, 4, 6);
+    if (width <= 1) column.fill(Block.CaveRock, 7, 9);
+    if (side === 0 && width === 1) column[7] = Block.Glass;
+    if (width === 0) column[9] = Block.Stone;
+  } else if (width === 2 && forward > 0) {
+    column[4] = Block.Stone;
+    if (side === -2) column[5] = Block.Torch;
+  } else if (side === -1 && width === 0) {
+    column.fill(Block.Planks, 3, 6);
+  }
+}
+
+function buildDungeonColumn(seed: number, x: number, z: number, column: Uint8Array) {
+  column.fill(Block.CaveRock);
+  if (x < 2 || z < 2 || x >= WORLD_SIZE - 2 || z >= WORLD_SIZE - 2) return;
+  const rx = Math.round((x - WORLD_SIZE / 2) / ROOM_SPACING);
+  const rz = Math.round((z - WORLD_SIZE / 2) / ROOM_SPACING);
+  const dx = x - WORLD_SIZE / 2 - rx * ROOM_SPACING;
+  const dz = z - WORLD_SIZE / 2 - rz * ROOM_SPACING;
+  const ax = Math.abs(dx);
+  const az = Math.abs(dz);
+  const hash = hash2(seed, rx, rz);
+  const kind = chamberKind(rx, rz, hash);
+  const noise = valueNoise(seed ^ 0x7ac3, x / 4, z / 4);
+  let clearance = dungeonClearance(seed, x, z);
+  if (kind === 'guardians' && ax <= 9 && az <= 8) {
+    clearance = ax >= 8 ? 7 : 11;
+  } else if (kind === 'bridge' && ax <= 9 && az <= 8) {
+    clearance = 10 - Math.floor(ax / 3) + Math.round(noise);
+  } else if (kind === 'lake' && dx * dx + dz * dz <= 100 + 14 * noise) {
+    clearance = Math.max(5, Math.round(10 - (ax + az) / 4 + noise));
+  }
+  if (!clearance) return;
+  column.fill(Block.Air, 1, clearance + 1);
+  if (kind === 'bridge') {
+    // A level deck joins both banks. The stone rim leaves three walkable lanes.
+    if (az <= 4 && ax <= 7) {
+      column[0] = ax <= 1 ? Block.Planks : ax === 2 ? Block.Stone : Block.Lava;
+      if (ax === 2) {
+        column[1] = Block.Stone;
+        if (az === 4 || az === 0) column[2] = Block.Torch;
+      }
+    }
+    if (ax === 3 && az === 5) column.fill(Block.Stone, 1, 6);
+    if (ax <= 3 && az === 5) column[6] = Block.Stone;
+    if (ax === 7 && az === 5) column[1] = Block.Torch;
+  } else if (kind === 'lake') {
+    const shore = (dx - 1) ** 2 + dz * dz * 1.4;
+    if (shore < 40 + 12 * noise) column[0] = Block.Water;
+    if (ax === 5 && az === 5) column[1] = Block.Torch;
+    if (dx === 5 && dz === 0) column.fill(Block.Water, 1, clearance + 1);
+    if (ax === 1 && dz === 0) column[0] = Block.Stone;
+  } else if (kind === 'guardians') {
+    guardian(column, ax - 5, az - 4);
+    if (ax === 2 && az === 7) column[1] = Block.Torch;
+  } else if (ax === 4 && az === 5) {
+    column[1] = Block.Torch;
+  }
+}
+
 export interface ChunkEditSnapshot {
   chunkX: number;
   chunkZ: number;
@@ -50,6 +165,9 @@ export function terrainHeight(seed: number, x: number, z: number) {
 
 export function findSpawnPosition(world: VoxelWorld) {
   const center = Math.floor(WORLD_SIZE / 2);
+  if (world.base === 'dungeons') {
+    return { x: center + 0.5, y: DUNGEON_FLOOR + 1, z: center + 0.5 };
+  }
   for (let radius = 0; radius <= 8; radius += 1) {
     for (let x = center - radius; x <= center + radius; x += 1) {
       for (let z = center - radius; z <= center + radius; z += 1) {
@@ -73,6 +191,7 @@ export function findSpawnPosition(world: VoxelWorld) {
 }
 
 export class VoxelWorld {
+  private readonly dungeonColumns?: Uint8Array;
   readonly edits = new Map<string, BlockId>();
   private readonly heightCache = new Int16Array(WORLD_SIZE * WORLD_SIZE);
   private readonly treeCache = new Map<
@@ -84,7 +203,12 @@ export class VoxelWorld {
     readonly worldId: string,
     readonly seed: number,
     chunks: readonly PersistedChunkEdits[] = [],
+    readonly base: WorldBase = 'hills',
+    layoutVersion = 2,
   ) {
+    if (base === 'dungeons' && layoutVersion >= 2) {
+      this.dungeonColumns = new Uint8Array(WORLD_SIZE * WORLD_SIZE * COLUMN_HEIGHT);
+    }
     for (const chunk of chunks) {
       if (chunk.worldId !== worldId) continue;
       this.importChunk(chunk.chunkX, chunk.chunkZ, chunk.edits);
@@ -99,18 +223,11 @@ export class VoxelWorld {
     const key = this.key(x, y, z);
     if (this.edits.has(key)) return this.edits.get(key) ?? Block.Air;
 
-    const height = this.surfaceHeight(x, z);
-    if (y <= height) {
-      if (y === height) return Block.Grass;
-      if (y >= height - 4) return Block.Dirt;
-      return Block.Stone;
-    }
-
-    const tree = this.treeBlock(x, y, z);
-    return tree;
+    return this.generatedBlock(x, y, z);
   }
 
   surfaceHeight(x: number, z: number) {
+    if (this.base === 'dungeons') return DUNGEON_ROOF;
     const index = z * WORLD_SIZE + x;
     const cached = this.heightCache[index];
     if (cached !== 0) return cached;
@@ -151,6 +268,35 @@ export class VoxelWorld {
   }
 
   generatedBlock(x: number, y: number, z: number): BlockId {
+    if (this.base === 'dungeons') {
+      if (y > DUNGEON_ROOF) return Block.Air;
+      if (y < DUNGEON_FLOOR) return Block.CaveRock;
+      if (this.dungeonColumns) {
+        const start = (z * WORLD_SIZE + x) * COLUMN_HEIGHT;
+        // The floor is always solid or liquid, so zero means not generated yet.
+        if (!this.dungeonColumns[start]) {
+          buildDungeonColumn(
+            this.seed,
+            x,
+            z,
+            this.dungeonColumns.subarray(start, start + COLUMN_HEIGHT),
+          );
+        }
+        return this.dungeonColumns[start + y - DUNGEON_FLOOR] as BlockId;
+      }
+      if (y === DUNGEON_FLOOR) return Block.CaveRock;
+      // Store clearance plus one so a solid column can also be cached.
+      const index = z * WORLD_SIZE + x;
+      if (!this.heightCache[index]) this.heightCache[index] = dungeonClearance(this.seed, x, z) + 1;
+      if (y - DUNGEON_FLOOR >= this.heightCache[index]) return Block.CaveRock;
+      if (y === DUNGEON_FLOOR + 1) {
+        const dx = Math.abs((x - WORLD_SIZE / 2) % ROOM_SPACING);
+        const dz = Math.abs((z - WORLD_SIZE / 2) % ROOM_SPACING);
+        if ((dx === 4 || dx === ROOM_SPACING - 4) && (dz === 5 || dz === ROOM_SPACING - 5))
+          return Block.Torch;
+      }
+      return Block.Air;
+    }
     const height = this.surfaceHeight(x, z);
     if (y <= height) {
       if (y === height) return Block.Grass;
@@ -220,8 +366,9 @@ export class VoxelWorld {
         z >= 0 &&
         y >= 0 &&
         y < WORLD_HEIGHT &&
+        Number.isInteger(block) &&
         block >= Block.Air &&
-        block <= Block.Glass
+        block <= Block.LadderWest
       ) {
         this.edits.set(this.key(originX + x, y, originZ + z), block as BlockId);
       }

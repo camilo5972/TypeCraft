@@ -12,6 +12,32 @@ export const Block = {
   Planks: 6,
   Leaves: 7,
   Glass: 8,
+  Torch: 9,
+  Water: 10,
+  TorchEast: 11,
+  TorchWest: 12,
+  TorchSouth: 13,
+  TorchNorth: 14,
+  Lava: 15,
+  CaveRock: 16,
+  Sheep: 17,
+  Chicken: 18,
+  Pig: 34,
+  Fence: 19,
+  Window: 20,
+  WindowX: 21,
+  Door: 22,
+  DoorX: 23,
+  DoorTop: 24,
+  DoorTopX: 25,
+  OpenDoor: 26,
+  OpenDoorX: 27,
+  OpenDoorTop: 28,
+  OpenDoorTopX: 29,
+  Ladder: 30,
+  LadderEast: 31,
+  LadderSouth: 32,
+  LadderWest: 33,
 } as const;
 
 export type BlockId = (typeof Block)[keyof typeof Block];
@@ -27,6 +53,41 @@ export const HOTBAR_BLOCKS: readonly BlockId[] = [
   Block.Glass,
 ];
 
+export const RESOURCES: readonly BlockId[] = [
+  ...HOTBAR_BLOCKS,
+  Block.Torch,
+  Block.Water,
+  Block.Lava,
+  Block.CaveRock,
+];
+
+export const ANIMALS: readonly BlockId[] = [Block.Sheep, Block.Chicken, Block.Pig];
+
+export const OBJECTS: readonly BlockId[] = [Block.Fence, Block.Door, Block.Window, Block.Ladder];
+export function isDoor(block: number) {
+  return block >= Block.Door && block <= Block.OpenDoorTopX;
+}
+export function isLadder(block: number) {
+  return block >= Block.Ladder && block <= Block.LadderWest;
+}
+export function isTorch(block: number) {
+  return block === Block.Torch || (block >= Block.TorchEast && block <= Block.TorchNorth);
+}
+
+export function isSolid(block: number) {
+  return (
+    block !== Block.Air &&
+    !isLadder(block) &&
+    !(isDoor(block) && block >= Block.OpenDoor) &&
+    !isTorch(block) &&
+    block !== Block.Water &&
+    block !== Block.Lava &&
+    block !== Block.Sheep &&
+    block !== Block.Chicken &&
+    block !== Block.Pig
+  );
+}
+
 export const BLOCK_NAMES: Record<BlockId, string> = {
   [Block.Air]: 'Air',
   [Block.Grass]: 'Grass',
@@ -37,6 +98,32 @@ export const BLOCK_NAMES: Record<BlockId, string> = {
   [Block.Planks]: 'Planks',
   [Block.Leaves]: 'Leaves',
   [Block.Glass]: 'Glass',
+  [Block.Torch]: 'Torch',
+  [Block.TorchEast]: 'Torch',
+  [Block.TorchWest]: 'Torch',
+  [Block.TorchSouth]: 'Torch',
+  [Block.TorchNorth]: 'Torch',
+  [Block.Water]: 'Water',
+  [Block.Lava]: 'Lava',
+  [Block.CaveRock]: 'Cave Rock',
+  [Block.Sheep]: 'Sheep',
+  [Block.Chicken]: 'Chicken',
+  [Block.Pig]: 'Pig',
+  [Block.Fence]: 'Fence',
+  [Block.Window]: 'Window',
+  [Block.WindowX]: 'Window',
+  [Block.Door]: 'Door',
+  [Block.DoorX]: 'Door',
+  [Block.DoorTop]: 'Door',
+  [Block.DoorTopX]: 'Door',
+  [Block.OpenDoor]: 'Door',
+  [Block.OpenDoorX]: 'Door',
+  [Block.OpenDoorTop]: 'Door',
+  [Block.OpenDoorTopX]: 'Door',
+  [Block.Ladder]: 'Ladder',
+  [Block.LadderEast]: 'Ladder',
+  [Block.LadderSouth]: 'Ladder',
+  [Block.LadderWest]: 'Ladder',
 };
 
 export interface PlayerPose {
