@@ -4,8 +4,8 @@ import {
   createReactNativeSQLitePersistence,
   persistedCollectionOptions,
 } from '@tanstack/react-native-db-sqlite-persistence';
-import type { PlayerPose, PersistedChunkEdits } from '../domain/blocks.ts';
-import { findSpawnPosition, VoxelWorld } from '../domain/terrain.ts';
+import type { BlockId, PlayerPose, PersistedChunkEdits } from '../domain/blocks.ts';
+import { findSpawnPosition, VoxelWorld, type WorldBase } from '../domain/terrain.ts';
 
 export const MAX_WORLDS = 5;
 
@@ -13,9 +13,13 @@ export interface WorldRecord extends PlayerPose {
   id: string;
   name: string;
   seed: number;
+  base?: WorldBase;
+  layoutVersion?: number;
   createdAt: number;
   lastPlayedAt: number;
   hasStarted: boolean;
+  favorites?: BlockId[];
+  animals?: string;
 }
 
 // Reuse the adapter and its transaction lock across Fast Refresh.
@@ -103,7 +107,7 @@ export async function listWorlds() {
     .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
 }
 
-export function createWorld(name: string, seed: number) {
+export function createWorld(name: string, seed: number, base: WorldBase = 'hills') {
   return enqueueWrite(async () => {
     await initializeWorldDatabase();
     if (worldsCollection.size >= MAX_WORLDS) {
@@ -112,11 +116,13 @@ export function createWorld(name: string, seed: number) {
 
     const now = Date.now();
     const id = `world-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const spawn = findSpawnPosition(new VoxelWorld(id, seed));
+    const spawn = findSpawnPosition(new VoxelWorld(id, seed, [], base));
     const world: WorldRecord = {
       id,
       name: name.trim() || 'New World',
       seed,
+      base,
+      layoutVersion: 2,
       createdAt: now,
       lastPlayedAt: now,
       hasStarted: false,
@@ -142,11 +148,23 @@ export function markWorldPlayed(worldId: string) {
   });
 }
 
-export function savePlayerPose(worldId: string, pose: PlayerPose) {
+export function saveFavorites(worldId: string, favorites: BlockId[]) {
   return enqueueWrite(async () => {
     await initializeWorldDatabase();
     if (!worldsCollection.has(worldId)) return;
     const tx = worldsCollection.update(worldId, (draft) => {
+      draft.favorites = [...favorites];
+    });
+    await tx.when('settled');
+  });
+}
+
+export function savePlayerPose(worldId: string, pose: PlayerPose, animals: string) {
+  return enqueueWrite(async () => {
+    await initializeWorldDatabase();
+    if (!worldsCollection.has(worldId)) return;
+    const tx = worldsCollection.update(worldId, (draft) => {
+      draft.animals = animals;
       draft.x = pose.x;
       draft.y = pose.y;
       draft.z = pose.z;

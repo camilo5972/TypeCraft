@@ -1,25 +1,45 @@
-import { buildAtlas, TILE, ATLAS_HEIGHT } from './renderer/atlas.ts';
+import { createFlock } from './renderer/flock.ts';
+import { species, type Voice } from './game/animals.ts';
+import { createSky } from './renderer/sky.ts';
+import { BlockParticles } from './renderer/blockParticles.ts';
+import {
+  buildAtlas,
+  TILE,
+  ATLAS_HEIGHT,
+  BRACKET_TILE,
+  LAVA_TILE,
+  TORCH_TILE,
+  WATER_TILE,
+  WOOL_TILE,
+} from './renderer/atlas.ts';
 import type { Frame, Surface } from '@typegpu/kit';
-import { d, std, tgpu, type TgpuBuffer, type TgpuRoot, type VertexFlag } from 'typegpu';
+import { common, d, std, tgpu, type TgpuBuffer, type TgpuRoot, type VertexFlag } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
-import { CHUNK_SIZE, type PlayerPose, type PersistedChunkEdits } from './domain/blocks.ts';
-import type { ChunkEditSnapshot } from './domain/terrain.ts';
+import { Block, CHUNK_SIZE, type PlayerPose, type PersistedChunkEdits } from './domain/blocks.ts';
+import type { ChunkEditSnapshot, WorldBase } from './domain/terrain.ts';
 import { VoxelWorld } from './domain/terrain.ts';
 import { GameSimulation } from './game/simulation.ts';
 import {
   buildTerrainMesh,
+  TORCH_RANGE,
   generateTerrainMesh,
   TERRAIN_RENDER_RADIUS,
   type TerrainMeshData,
 } from './renderer/terrainMesh.ts';
 
 export interface SceneOptions {
+  animals: string | undefined;
   worldId: string;
   seed: number;
+  base: WorldBase;
+  layoutVersion: number;
   hasStarted: boolean;
   chunks: readonly PersistedChunkEdits[];
   player: PlayerPose;
   onTerrainReady: () => void;
+  onBlockBroken: () => void;
+  onAnimalSound: Voice;
+  onLavaPulse: () => void;
   onChunkEdits: (snapshot: ChunkEditSnapshot) => void;
 }
 
@@ -30,13 +50,30 @@ const Vertex = d.unstruct({
 });
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: SceneOptions) {
-  const world = new VoxelWorld(options.worldId, options.seed, options.chunks);
-  const game = new GameSimulation(world, options.hasStarted ? options.player : undefined);
+  const world = new VoxelWorld(
+    options.worldId,
+    options.seed,
+    options.chunks,
+    options.base,
+    options.layoutVersion,
+  );
+  const game = new GameSimulation(
+    world,
+    options.hasStarted ? options.player : undefined,
+    options.animals,
+  );
   let centerChunkX = Math.floor(game.pose.x / 16);
   let centerChunkZ = Math.floor(game.pose.z / 16);
 
+  const dungeon = world.base === 'dungeons';
+  const sky = createSky(root, surface.format, dungeon);
+  const { sunlight, horizon } = sky;
   const vertexLayout = tgpu.vertexLayout(d.disarrayOf(Vertex));
   const viewProjection = root.createUniform(d.mat4x4f);
+  const torchIntensity = root.createUniform(d.f32, 1);
+  let torchPhase = 0;
+  const liquidPhase = root.createUniform(d.f32, 0);
+  let liquidTime = 0;
   const atlas = root
     .createTexture({ size: [TILE, ATLAS_HEIGHT], format: 'rgba8unorm' })
     .$usage('sampled');
@@ -51,12 +88,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
     out: {
       position: d.builtin.position,
       tint: d.vec3f,
-      uv: d.vec2f,
+      uv: d.vec3f,
       depth: d.f32,
     },
   })(({ positionTile, normalOcclusion, texcoord }) => {
     'use gpu';
-    const position = d.vec3f(positionTile.xyz);
+    let position = d.vec3f(positionTile.xyz);
+    if (
+      positionTile.w === TORCH_TILE ||
+      positionTile.w === BRACKET_TILE ||
+      positionTile.w >= WOOL_TILE
+    )
+      position = position * 0.0625;
     const material = d.f32(positionTile.w);
     const normal = normalOcclusion.xyz;
     const uv = texcoord.xy;
@@ -64,26 +107,72 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
     // The length of the packed normal carries corner occlusion.
     const ambient = std.length(normal);
     const sun = std.max(std.dot(normal, d.vec3f(-0.46, 0.82, 0.34)), 0);
-    const tint = d.vec3f(0.62, 0.68, 0.77) * ambient + d.vec3f(0.51, 0.42, 0.29) * sun;
+    let tint = d.vec3f(0.62, 0.68, 0.77) * ambient + d.vec3f(0.51, 0.42, 0.29) * sun;
+    if (dungeon) {
+      const light = normalOcclusion.w * torchIntensity.$;
+      tint =
+        d.vec3f(0.16, 0.18, 0.27) * ambient +
+        d.vec3f(0.09, 0.09, 0.12) * sun +
+        d.vec3f(1.65, 1.02, 0.47) * light;
+    } else {
+      const day = sunlight.$.w;
+      const direct = std.max(std.dot(normal, sunlight.$.xyz), 0);
+      const ambientColor = std.mix(d.vec3f(0.24, 0.29, 0.46), d.vec3f(0.62, 0.68, 0.77), day);
+      const sunColor = std.mix(d.vec3f(0.51, 0.42, 0.29), d.vec3f(0.83, 0.36, 0.12), horizon.$.w);
+      tint = ambientColor * ambient + sunColor * direct * day;
+      tint = tint + d.vec3f(0.48, 0.24, 0.06) * normalOcclusion.w * torchIntensity.$;
+    }
+    if (positionTile.w === TORCH_TILE && uv.y < 0.375) {
+      tint = d.vec3f(1.35, 1.2, 1) * (0.5 + 0.5 * torchIntensity.$);
+    }
+    let atlasUV = d.vec2f(0.001 + uv.x * 0.998, material - 0.999 + uv.y * 0.998);
+    let liquidRow = d.f32(0);
+    if (positionTile.w === WATER_TILE) {
+      // Shared world coordinates keep ripples in phase across chunk boundaries.
+      const phase = liquidPhase.$ * 2;
+      const swell = std.sin(position.x * 1.7 + position.z * 0.9 - phase * 3);
+      const ripple = std.sin(position.z * 2.3 - position.x * 0.7 + position.y + phase * 5);
+      const drift = phase / 6.2831853;
+      liquidRow = d.f32(WATER_TILE - 1);
+      atlasUV = d.vec2f(uv.x - drift + ripple * 0.075, uv.y + drift + swell * 0.095);
+      const glint = std.max(0, (swell + ripple) * 0.5);
+      tint = tint + d.vec3f(0.38, 0.26, 0.18) * glint * glint;
+    } else if (positionTile.w === LAVA_TILE) {
+      const phase = liquidPhase.$;
+      const flow = std.sin(position.x * 1.4 + position.z * 1.8 + phase * 3);
+      const heat = std.cos(position.y * 2.1 + position.z - position.x - phase * 5);
+      liquidRow = d.f32(LAVA_TILE - 1);
+      atlasUV = d.vec2f(uv.x + flow * 0.12, uv.y - phase / 6.2831853 + heat * 0.08);
+      tint = d.vec3f(1.08, 0.96, 0.85) + d.vec3f(0.08, 0.16, 0.12) * heat;
+    }
     return {
       position: clip,
       tint,
-      uv: d.vec2f(0.001 + uv.x * 0.998, material - 0.999 + uv.y * 0.998),
+      uv: d.vec3f(atlasUV, liquidRow),
       depth: clip.w,
     };
   });
 
   const fragment = tgpu.fragmentFn({
-    in: { tint: d.vec3f, uv: d.vec2f, depth: d.f32 },
+    in: { tint: d.vec3f, uv: d.vec3f, depth: d.f32 },
     out: d.vec4f,
   })(({ tint, uv, depth }) => {
     'use gpu';
-    const pixel = std.textureLoad(tiles.$, d.vec2i(uv * 16), 0);
+    // The atlas row stays constant while the animated coordinates wrap.
+    let sampleUV = d.vec2f(uv.xy);
+    if (uv.z > 0.5) {
+      sampleUV = std.fract(uv.xy) + d.vec2f(0, std.round(uv.z));
+    }
+    const pixel = std.textureLoad(tiles.$, d.vec2i(sampleUV * 16), 0);
     if (pixel.a < 0.5) {
       std.discard();
     }
+    if (dungeon) {
+      const haze = std.smoothstep(5, 24, depth);
+      return d.vec4f(std.mix(pixel.rgb * tint, d.vec3f(0.018, 0.016, 0.045), haze), 1);
+    }
     const mist = std.smoothstep(13, 39, depth);
-    return d.vec4f(std.mix(pixel.rgb * tint, d.vec3f(0.61, 0.81, 0.96), mist), 1);
+    return d.vec4f(std.mix(pixel.rgb * tint, horizon.$.xyz, mist), 1);
   });
 
   const pipeline = root.createRenderPipeline({
@@ -97,6 +186,71 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       depthCompare: 'less',
     },
     primitive: { cullMode: 'back' },
+  });
+
+  const particles = new BlockParticles();
+  const flock = createFlock(root, surface.format, viewProjection, tiles);
+  game.animals.onSound = options.onAnimalSound;
+  game.animals.onDeath = (a) => particles.emit(a.x - 0.5, a.y, a.z - 0.5, species[a.kind].block);
+  game.animals.onDust = (a) => particles.emit(a.x - 0.5, a.y, a.z - 0.5, Block.Dirt, true);
+  const particleLayout = tgpu.vertexLayout(
+    d.disarrayOf(
+      d.unstruct({
+        center: d.float32x4,
+        offsetUV: d.float32x4,
+      }),
+    ),
+  );
+  const particleBuffer = root
+    .createBuffer(particleLayout.schemaForCount(particles.capacity))
+    .$usage('vertex');
+  const particleVertex = tgpu.vertexFn({
+    in: { center: d.vec4f, offsetUV: d.vec4f },
+    out: { position: d.builtin.position, tint: d.vec3f, uv: d.vec3f, depth: d.f32 },
+  })(({ center, offsetUV }) => {
+    'use gpu';
+    const clip = viewProjection.$ * d.vec4f(center.xyz, 1);
+    return {
+      position: clip + d.vec4f(offsetUV.xy, 0, 0),
+      tint: d.vec3f(center.w),
+      uv: d.vec3f(offsetUV.zw, 0),
+      depth: clip.w,
+    };
+  });
+  const particlePipeline = root.createRenderPipeline({
+    vertex: particleVertex,
+    fragment,
+    attribs: { ...particleLayout.attrib },
+    targets: { format: surface.format },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+
+  const damageOpacity = root.createUniform(d.f32, 0);
+  const pulsePeriod = 0.85;
+  let contactTime: number | undefined;
+  let damageAlpha = 0;
+  const damageFragment = tgpu.fragmentFn({
+    in: { uv: d.vec2f },
+    out: d.vec4f,
+  })(({ uv }) => {
+    'use gpu';
+    const edge = std.abs(uv * 2 - 1);
+    const squared = edge * edge;
+    const radius = std.dot(squared, squared);
+    const halo = std.smoothstep(0.08, 1.35, radius);
+    return d.vec4f(1, 0.055, 0.012, halo * damageOpacity.$);
+  });
+  const damagePipeline = root.createRenderPipeline({
+    vertex: common.fullScreenTriangle,
+    fragment: damageFragment,
+    targets: {
+      format: surface.format,
+      blend: {
+        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+        alpha: { srcFactor: 'zero', dstFactor: 'one' },
+      },
+    },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
   });
 
   const view = mat4.create();
@@ -354,15 +508,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
 
   function rebuildChangedChunks(edits: ReturnType<GameSimulation['tick']>['edits']) {
     const affected = new Set<string>();
+    const radius = dungeon ? TORCH_RANGE : 1;
     for (const { x, z } of edits) {
       for (
-        let cx = Math.floor((x - 1) / CHUNK_SIZE);
-        cx <= Math.floor((x + 1) / CHUNK_SIZE);
+        let cx = Math.floor((x - radius) / CHUNK_SIZE);
+        cx <= Math.floor((x + radius) / CHUNK_SIZE);
         cx++
       ) {
         for (
-          let cz = Math.floor((z - 1) / CHUNK_SIZE);
-          cz <= Math.floor((z + 1) / CHUNK_SIZE);
+          let cz = Math.floor((z - radius) / CHUNK_SIZE);
+          cz <= Math.floor((z + radius) / CHUNK_SIZE);
           cz++
         ) {
           affected.add(`${cx},${cz}`);
@@ -428,11 +583,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
         if (visibleChunks.size < initialCount) return;
       }
       const changes = game.tick(starting ? 0 : frame.dt);
+      torchPhase = (torchPhase + (frame.dt * 2 * Math.PI) / 1.6) % (2 * Math.PI);
+      liquidTime = (liquidTime + frame.dt) % 24;
+      liquidPhase.write((liquidTime * Math.PI) / 12);
+      torchIntensity.write(1 + 0.32 * Math.sin(torchPhase));
       if (changes.chunks.length > 0) {
         for (const dirty of changes.chunks) {
           const [chunkX, chunkZ] = dirty.split(',').map(Number);
           const snapshot = world.exportChunk(chunkX, chunkZ);
           options.onChunkEdits(snapshot);
+        }
+        // A support block and its attached torch can break together.
+        if (changes.edits.some((edit) => edit.block === Block.Air)) options.onBlockBroken();
+        for (const edit of changes.edits) {
+          if (edit.block === Block.Air) particles.emit(edit.x, edit.y, edit.z, edit.previous);
         }
         rebuildChangedChunks(changes.edits);
       }
@@ -457,7 +621,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       const pass = frame.encoder.beginRenderPass({
         colorAttachments: {
           view: colorView,
-          clearValue: { r: 0.61, g: 0.81, b: 0.96, a: 1 },
+          clearValue: dungeon
+            ? { r: 0.018, g: 0.016, b: 0.045, a: 1 }
+            : { r: 0.61, g: 0.81, b: 0.96, a: 1 },
           loadOp: 'clear',
           storeOp: 'store',
         },
@@ -468,6 +634,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
           depthStoreOp: 'store',
         },
       });
+      sky.draw?.(pass, view, projection, eye);
       if (vertexCount > 0) {
         for (const [key, mesh] of visibleChunks) {
           if (!chunkIntersectsCamera(key, cameraDirection.x, cameraDirection.z)) continue;
@@ -476,6 +643,25 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
             pipeline.with(vertexLayout, gpuMesh.buffer).with(pass).draw(gpuMesh.vertexCount);
           }
         }
+      }
+      flock.draw(pass, game.animals.active, dungeon ? 0.68 : 1);
+      const count = particles.update(frame.dt, projection[0], projection[5]);
+      if (count > 0) {
+        root.device.queue.writeBuffer(particleBuffer.buffer, 0, particles.vertices, 0, count * 8);
+        particlePipeline.with(particleLayout, particleBuffer).with(pass).draw(count);
+      }
+      if (game.feetTouchLava()) {
+        const elapsed = contactTime === undefined ? 0 : contactTime + frame.dt;
+        if (contactTime === undefined || elapsed >= pulsePeriod) options.onLavaPulse();
+        contactTime = elapsed % pulsePeriod;
+        damageAlpha = 0.53 + 0.24 * Math.cos((contactTime * 2 * Math.PI) / pulsePeriod);
+      } else {
+        contactTime = undefined;
+        damageAlpha = Math.max(0, damageAlpha - frame.dt * 3.5);
+      }
+      if (damageAlpha > 0) {
+        damageOpacity.write(damageAlpha);
+        damagePipeline.with(pass).draw(3);
       }
       pass.end();
       if (starting) {
@@ -486,6 +672,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       }
     },
     destroy() {
+      sky.destroy?.();
+      flock.destroy();
+      particleBuffer.destroy();
       atlas.destroy();
       for (const gpuMesh of chunkBuffers.values()) gpuMesh.buffer.destroy();
       depthTexture?.destroy();

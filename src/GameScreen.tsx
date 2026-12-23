@@ -1,3 +1,5 @@
+import { useAnimalSounds } from './game/voices.ts';
+import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useState } from 'react';
 import type { Stage } from '@typegpu/kit/native/react';
 import { useScene } from '@typegpu/kit/native/react';
@@ -23,6 +25,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   BLOCK_NAMES,
+  type BlockId,
   HOTBAR_BLOCKS,
   type PlayerPose,
   type PersistedChunkEdits,
@@ -30,29 +33,29 @@ import {
 import type { ChunkEditSnapshot } from './domain/terrain.ts';
 import { createSceneOnWorker } from './hosts.ts';
 import { createScene, type SceneOptions } from './scene.ts';
-import { saveChunkEdits, savePlayerPose, type WorldRecord } from './storage/worldDatabase.ts';
+import { ResourceGallery, ResourceIcon } from './ResourceGallery.tsx';
+import {
+  saveFavorites,
+  saveChunkEdits,
+  savePlayerPose,
+  type WorldRecord,
+} from './storage/worldDatabase.ts';
 
 const JOYSTICK_SIZE = 112;
 const THUMB_SIZE = 37;
 const THUMB_TRAVEL = (JOYSTICK_SIZE - THUMB_SIZE) / 2 - 2;
 const PLAYER_SAVE_INTERVAL_MS = 4_000;
 
-const ICONS = [
-  undefined,
-  require('../assets/blocks/1.png'),
-  require('../assets/blocks/2.png'),
-  require('../assets/blocks/3.png'),
-  require('../assets/blocks/4.png'),
-  require('../assets/blocks/5.png'),
-  require('../assets/blocks/6.png'),
-  require('../assets/blocks/7.png'),
-  require('../assets/blocks/8.png'),
-];
-
 type GameScene = Awaited<ReturnType<typeof createScene>>;
 
 function formatCoordinate(value: number) {
   return Math.floor(value).toString().padStart(3, '0');
+}
+
+function impact(style: Haptics.ImpactFeedbackStyle) {
+  void Haptics.impactAsync(style).catch(() => {
+    // Haptics are optional on devices without native support.
+  });
 }
 
 function maxRate60() {
@@ -85,6 +88,16 @@ function flyVertical({ scene }: Stage<GameScene>, direction: number) {
   scene.game.setFlyVertical(direction);
 }
 
+function beginAttacking({ scene }: Stage<GameScene>) {
+  'worklet';
+  scene.game.startAttacking();
+}
+
+function endAttacking({ scene }: Stage<GameScene>) {
+  'worklet';
+  scene.game.stopAttacking();
+}
+
 function beginBreaking({ scene }: Stage<GameScene>) {
   'worklet';
   scene.game.startBreaking();
@@ -100,14 +113,14 @@ function placeBlock({ scene }: Stage<GameScene>) {
   scene.game.place();
 }
 
-function chooseBlock({ scene }: Stage<GameScene>, index: number) {
+function chooseBlock({ scene }: Stage<GameScene>, block: BlockId) {
   'worklet';
-  scene.game.selectHotbar(index);
+  scene.game.selectBlock(block);
 }
 
 function readPlayerPose({ scene }: Stage<GameScene>) {
   'worklet';
-  return scene.game.snapshot();
+  return { pose: scene.game.snapshot(), animals: scene.game.animals.snapshot() };
 }
 
 function coordinateLabel(pose: PlayerPose) {
@@ -170,6 +183,30 @@ function ControlButton({
   );
 }
 
+function LoadingCabin() {
+  const [translateY] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    const float = Animated.loop(
+      Animated.timing(translateY, {
+        toValue: -10,
+        duration: 2800,
+        easing: (t) => (1 - Math.cos(2 * Math.PI * t)) / 2,
+        useNativeDriver: true,
+        isInteraction: false,
+      }),
+    );
+    float.start();
+    return () => float.stop();
+  }, [translateY]);
+
+  return (
+    <Animated.Image
+      source={require('../assets/launch-cabin.png')}
+      style={[styles.cabin, { transform: [{ translateY }] }]}
+    />
+  );
+}
+
 export function GameScreen({
   world,
   chunks,
@@ -182,8 +219,11 @@ export function GameScreen({
   const [ready, setReady] = useState(false);
   const [paused, setPaused] = useState(false);
   const [flying, setFlying] = useState(false);
+  const [gallery, setGallery] = useState(false);
+  const [favorites, setFavorites] = useState<readonly BlockId[]>(world.favorites ?? HOTBAR_BLOCKS);
   const [selectedBlock, setSelectedBlock] = useState(world.selectedBlock);
   const updateCoordinates = React.useRef<((label: string) => void) | null>(null);
+  const lastAnimals = React.useRef(world.animals);
   const lastSaved = React.useRef<PlayerPose | undefined>(world.hasStarted ? world : undefined);
   const [saveError, setSaveError] = useState('');
   const onChunkEdits = useCallback(
@@ -196,17 +236,24 @@ export function GameScreen({
     },
     [world.id],
   );
+  const onAnimalSound = useAnimalSounds(paused || gallery);
   const sceneOptions: SceneOptions = {
+    onAnimalSound,
     worldId: world.id,
     seed: world.seed,
+    base: world.base ?? 'hills',
+    layoutVersion: world.layoutVersion ?? 1,
     hasStarted: world.hasStarted,
     chunks,
     player: world,
+    animals: world.animals,
     onTerrainReady: () => setReady(true),
+    onBlockBroken: () => impact(Haptics.ImpactFeedbackStyle.Light),
+    onLavaPulse: () => impact(Haptics.ImpactFeedbackStyle.Medium),
     onChunkEdits,
   };
   const { canvas, scene, error } = useScene(createSceneOnWorker, sceneOptions, {
-    paused,
+    paused: paused || gallery,
     maxRate: maxRate60,
     maxPixelRatio: 1.5,
   });
@@ -263,12 +310,57 @@ export function GameScreen({
     },
   });
 
+  // Keep mining on its own recognizer so a joystick drag cannot claim the press.
+  const [breaking, setBreaking] = useState(false);
+  const breakGesture = usePanGesture({
+    simultaneousWith: [moveGesture, lookGesture],
+    minDistance: 0,
+    maxPointers: 1,
+    shouldCancelWhenOutside: true,
+    onTouchesDown: () => {
+      'worklet';
+      send?.(beginBreaking);
+      scheduleOnRN(setBreaking, true);
+    },
+    onFinalize: () => {
+      'worklet';
+      send?.(endBreaking);
+      scheduleOnRN(setBreaking, false);
+    },
+  });
+
+  const [attacking, setAttacking] = useState(false);
+  const attackGesture = usePanGesture({
+    simultaneousWith: [moveGesture, lookGesture],
+    minDistance: 0,
+    maxPointers: 1,
+    shouldCancelWhenOutside: true,
+    onTouchesDown: () => {
+      'worklet';
+      send?.(beginAttacking);
+      scheduleOnRN(setAttacking, true);
+    },
+    onFinalize: () => {
+      'worklet';
+      send?.(endAttacking);
+      scheduleOnRN(setAttacking, false);
+    },
+  });
+
+  const releaseActions = useCallback(() => {
+    send?.(endBreaking);
+    send?.(endAttacking);
+    setBreaking(false);
+    setAttacking(false);
+  }, [send]);
+
   const persistPlayer = useCallback(async () => {
     if (!scene) return;
     try {
-      const pose = await scene.run(readPlayerPose);
+      const { pose, animals } = await scene.run(readPlayerPose);
       const previous = lastSaved.current;
       if (
+        lastAnimals.current === animals &&
         previous &&
         previous.x === pose.x &&
         previous.y === pose.y &&
@@ -279,7 +371,8 @@ export function GameScreen({
       )
         return;
       updateCoordinates.current?.(coordinateLabel(pose));
-      await savePlayerPose(world.id, pose);
+      await savePlayerPose(world.id, pose, animals);
+      lastAnimals.current = animals;
       lastSaved.current = pose;
       setSaveError('');
     } catch (cause) {
@@ -289,19 +382,24 @@ export function GameScreen({
 
   useEffect(() => {
     if (!scene) return;
+    if (ready && lastAnimals.current === undefined) void persistPlayer();
     const interval = setInterval(() => void persistPlayer(), PLAYER_SAVE_INTERVAL_MS);
     // Pause, exit and background save before the scene worker is disposed.
     return () => clearInterval(interval);
-  }, [persistPlayer, scene]);
+  }, [persistPlayer, scene, ready]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'inactive' || state === 'background') void persistPlayer();
+      if (state === 'inactive' || state === 'background') {
+        releaseActions();
+        void persistPlayer();
+      }
     });
     return () => subscription.remove();
-  }, [persistPlayer]);
+  }, [persistPlayer, releaseActions]);
 
   async function pauseGame() {
+    releaseActions();
     await persistPlayer();
     send?.(movement, 0, 0);
     setPaused(true);
@@ -313,7 +411,25 @@ export function GameScreen({
     onBack();
   }
 
-  const selectedIndex = Math.max(0, HOTBAR_BLOCKS.indexOf(selectedBlock));
+  function equipResource(block: BlockId) {
+    send?.(chooseBlock, block);
+    setSelectedBlock(block);
+  }
+
+  function selectResource(block: BlockId) {
+    equipResource(block);
+    setGallery(false);
+  }
+
+  function assignFavorite(block: BlockId, slot: number) {
+    const next = [...favorites];
+    const existing = next.indexOf(block);
+    if (existing >= 0) next[existing] = next[slot];
+    next[slot] = block;
+    setFavorites(next);
+    void saveFavorites(world.id, next).catch(() => setSaveError('Could not save favorites.'));
+    equipResource(block);
+  }
 
   return (
     <>
@@ -393,21 +509,34 @@ export function GameScreen({
             </View>
 
             <View style={styles.centerControls}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open resources"
+                onPress={() => {
+                  send?.(movement, 0, 0);
+                  send?.(flyVertical, 0);
+                  releaseActions();
+                  setGallery(true);
+                }}
+                style={styles.resources}
+              >
+                <ResourceIcon block={selectedBlock} size={21} />
+                <Text style={styles.resourceName}>{BLOCK_NAMES[selectedBlock]}</Text>
+                <Text style={styles.gridIcon}>▦ Resources</Text>
+              </Pressable>
               <View style={styles.hotbar}>
-                {HOTBAR_BLOCKS.map((block, index) => {
-                  const selected = index === selectedIndex;
+                {favorites.map((block, index) => {
+                  const selected = block === selectedBlock;
                   return (
                     <Pressable
                       key={block}
                       accessibilityRole="button"
+                      accessibilityState={{ selected }}
                       accessibilityLabel={`Select ${BLOCK_NAMES[block]}`}
-                      onPress={() => {
-                        send?.(chooseBlock, index);
-                        setSelectedBlock(block);
-                      }}
+                      onPress={() => selectResource(block)}
                       style={[styles.hotbarSlot, selected && styles.hotbarSelected]}
                     >
-                      <Image source={ICONS[block]} style={styles.blockSwatch} />
+                      <ResourceIcon block={block} size={22} />
                       <Text style={[styles.slotIndex, selected && styles.slotIndexSelected]}>
                         {index + 1}
                       </Text>
@@ -418,44 +547,78 @@ export function GameScreen({
             </View>
 
             <View style={styles.rightControls}>
-              <GestureDetector gesture={jumpGesture}>
-                <View
-                  accessible
-                  accessibilityRole="button"
-                  accessibilityLabel="Jump"
-                  onAccessibilityTap={() => send?.(jump)}
-                  style={[styles.actionButton, styles.actionButtonSmall]}
-                >
-                  <Text style={[styles.actionLabel, styles.actionLabelSmall]}>＋</Text>
-                  <Text style={styles.actionCaption}>JUMP</Text>
-                </View>
-              </GestureDetector>
-              <GestureDetector gesture={placeGesture}>
-                <View
-                  accessible
-                  accessibilityRole="button"
-                  accessibilityLabel="Place"
-                  style={styles.actionButton}
-                >
-                  <Text style={styles.actionLabel}>▦</Text>
-                  <Text style={styles.actionCaption}>PLACE</Text>
-                </View>
-              </GestureDetector>
-              <ControlButton
-                label="▧"
-                caption="BREAK"
-                simultaneousWith={[moveGesture, lookGesture]}
-                accent
-                onPressIn={() => send?.(beginBreaking)}
-                onPressOut={() => send?.(endBreaking)}
-              />
+              <View style={styles.blockActions}>
+                <GestureDetector gesture={attackGesture}>
+                  <View
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Attack"
+                    onAccessibilityTap={() => {
+                      send?.(beginAttacking);
+                      send?.(endAttacking);
+                    }}
+                    style={[
+                      styles.actionButton,
+                      styles.attackButton,
+                      attacking && styles.actionPressed,
+                    ]}
+                  >
+                    <Image source={require('../assets/attack.png')} style={styles.attackIcon} />
+                    <Text style={[styles.actionCaption, styles.attackCaption]}>ATTACK</Text>
+                  </View>
+                </GestureDetector>
+                <GestureDetector gesture={jumpGesture}>
+                  <View
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Jump"
+                    onAccessibilityTap={() => send?.(jump)}
+                    style={styles.actionButton}
+                  >
+                    <Text style={[styles.actionLabel, styles.actionLabelSmall]}>＋</Text>
+                    <Text style={styles.actionCaption}>JUMP</Text>
+                  </View>
+                </GestureDetector>
+              </View>
+              <View style={styles.blockActions}>
+                <GestureDetector gesture={breakGesture}>
+                  <View
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Break"
+                    onAccessibilityTap={() => {
+                      send?.(beginBreaking);
+                      send?.(endBreaking);
+                    }}
+                    style={[
+                      styles.actionButton,
+                      styles.actionButtonAccent,
+                      breaking && styles.actionPressed,
+                    ]}
+                  >
+                    <Text style={styles.actionLabel}>▧</Text>
+                    <Text style={styles.actionCaption}>BREAK</Text>
+                  </View>
+                </GestureDetector>
+                <GestureDetector gesture={placeGesture}>
+                  <View
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Place"
+                    style={styles.actionButton}
+                  >
+                    <Text style={styles.actionLabel}>▦</Text>
+                    <Text style={styles.actionCaption}>PLACE</Text>
+                  </View>
+                </GestureDetector>
+              </View>
             </View>
           </View>
         </SafeAreaView>
 
         {!ready && !error && (
           <View style={styles.worldCover} accessibilityViewIsModal>
-            <Image source={require('../assets/launch-cabin.png')} style={styles.cabin} />
+            <LoadingCabin />
             <Text style={styles.opening} numberOfLines={1}>
               Opening {world.name}…
             </Text>
@@ -478,6 +641,15 @@ export function GameScreen({
           </View>
         ) : null}
 
+        {gallery && (
+          <ResourceGallery
+            favorites={favorites}
+            selected={selectedBlock}
+            onSelect={selectResource}
+            onAssign={assignFavorite}
+            onClose={() => setGallery(false)}
+          />
+        )}
         {paused && !error ? (
           <View style={styles.pauseOverlay}>
             <View style={styles.pauseCard}>
@@ -599,8 +771,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     minHeight: 105,
     marginHorizontal: -10,
+    gap: 6,
   },
-  leftControls: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, width: '28%' },
+  leftControls: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, minWidth: 164 },
   joystickOuter: {
     width: JOYSTICK_SIZE,
     height: JOYSTICK_SIZE,
@@ -642,8 +815,23 @@ const styles = StyleSheet.create({
   flightControls: { alignItems: 'center', gap: 4, paddingBottom: 4 },
   verticalButtons: { flexDirection: 'column', gap: 2 },
   centerControls: { alignItems: 'center', justifyContent: 'flex-end', flex: 1, minWidth: 0 },
+  resources: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: '#142024ed',
+    borderColor: '#acbcab',
+    borderWidth: 1,
+    borderRadius: 8,
+    marginBottom: 5,
+    paddingHorizontal: 10,
+    height: 38,
+  },
+  resourceName: { color: '#fffce8', fontSize: 12, fontWeight: '700' },
+  gridIcon: { color: '#bef47b', fontSize: 12, fontWeight: '700' },
   hotbar: {
-    alignSelf: 'stretch',
+    width: '100%',
+    maxWidth: 364,
     flexDirection: 'row',
     justifyContent: 'center',
     padding: 4,
@@ -652,16 +840,13 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(229,235,224,0.64)',
   },
   hotbarSlot: {
-    flex: 1,
-    minWidth: 26,
-    maxWidth: 35,
-    height: 40,
+    width: '12.5%',
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.22)',
     backgroundColor: 'rgba(65,70,64,0.52)',
-    marginHorizontal: 1,
   },
   hotbarSelected: {
     borderWidth: 2,
@@ -669,7 +854,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(144,147,116,0.66)',
     transform: [{ scale: 1.08 }],
   },
-  blockSwatch: { width: 24, height: 24, marginBottom: 4 },
   slotIndex: {
     position: 'absolute',
     left: 2,
@@ -679,12 +863,13 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   slotIndexSelected: { color: '#fff7bf' },
+  blockActions: { gap: 14 },
   rightControls: {
-    width: '28%',
+    minWidth: 164,
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'flex-end',
-    gap: 6,
+    gap: 14,
   },
   actionButton: {
     minWidth: 52,
@@ -696,6 +881,12 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: 'rgba(239,241,226,0.57)',
   },
+  attackButton: {
+    borderColor: '#ff9b87',
+    backgroundColor: 'rgba(76,29,27,0.86)',
+  },
+  attackIcon: { width: 24, height: 24 },
+  attackCaption: { color: '#ffe1d9' },
   actionButtonAccent: {
     borderColor: 'rgba(255,224,164,0.9)',
     backgroundColor: 'rgba(64,47,30,0.84)',
