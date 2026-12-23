@@ -1,3 +1,4 @@
+import { Credits } from './Credits.tsx';
 import * as SplashScreen from 'expo-splash-screen';
 import React, { useEffect, useState } from 'react';
 import {
@@ -29,14 +30,20 @@ import {
   type WorldRecord,
 } from './storage/worldDatabase.ts';
 
-const icons = [
-  require('../assets/blocks/1.png'),
-  require('../assets/blocks/5.png'),
-  require('../assets/blocks/7.png'),
-  require('../assets/blocks/3.png'),
-  require('../assets/blocks/4.png'),
-  require('../assets/blocks/6.png'),
-];
+import type { WorldBase } from './domain/terrain.ts';
+
+const templates = {
+  hills: {
+    name: 'Green Hills',
+    detail: 'Rolling hills and trees',
+    icon: require('../assets/blocks/1.png'),
+  },
+  dungeons: {
+    name: 'Dungeons',
+    detail: 'Lakes, lava and ruins',
+    icon: require('../assets/blocks/3.png'),
+  },
+} as const;
 
 function makeSeed() {
   return Math.floor(Math.random() * 0x7fffffff);
@@ -57,6 +64,7 @@ const launchFallback = setTimeout(revealLibrary, 6000);
 
 export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void }) {
   const [worlds, setWorlds] = useState<WorldRecord[]>([]);
+  const [base, setBase] = useState<WorldBase>('hills');
   const [name, setName] = useState('');
   const [composerVisible, setComposerVisible] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -92,7 +100,7 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
     setBusy(true);
     setError('');
     try {
-      const world = await createWorld(name, makeSeed());
+      const world = await createWorld(name, makeSeed(), base);
       setName('');
       setComposerVisible(false);
       setWorlds(await listWorlds());
@@ -184,6 +192,7 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
           accessible={false}
           onLoadEnd={() => setArtReady(true)}
         />
+        <Credits left={insets.left + 16} top={insets.top + 12} />
         <Text
           adjustsFontSizeToFit
           numberOfLines={1}
@@ -233,7 +242,7 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
           <ActivityIndicator style={styles.center} color="#bded78" />
         ) : empty ? (
           <View style={styles.center}>
-            {!compact && <Image source={icons[0]} style={styles.icon} />}
+            {!compact && <Image source={templates.hills.icon} style={styles.icon} />}
             <Text style={[heading, styles.name]}>Your adventure starts here</Text>
             <Text style={styles.meta}>Build at your own pace in Creative Mode.</Text>
           </View>
@@ -242,12 +251,14 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
             {worlds.map((world, i) => (
               <View key={world.id} style={[styles.card, compact && { padding: 8, gap: 6 }]}>
                 <View style={styles.row}>
-                  <Image style={styles.icon} source={icons[Math.abs(world.seed) % icons.length]} />
+                  <Image style={styles.icon} source={templates[world.base ?? 'hills'].icon} />
                   <View style={styles.details}>
                     <Text numberOfLines={1} style={[heading, styles.name]}>
                       {world.name}
                     </Text>
-                    <Text style={styles.meta}>Creative · 256 × 256</Text>
+                    <Text style={styles.meta}>
+                      {templates[world.base ?? 'hills'].name} · 256 × 256
+                    </Text>
                     <Text selectable style={styles.seed}>
                       Seed {world.seed}
                     </Text>
@@ -297,6 +308,7 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
               accessibilityRole="button"
               onPress={() => {
                 setError('');
+                setBase('hills');
                 setComposerVisible(true);
               }}
               style={({ pressed }) => [
@@ -350,9 +362,54 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
                 placeholderTextColor="#a6b7b8"
                 maxLength={24}
                 returnKeyType="done"
-                onSubmitEditing={() => void handleCreate()}
+                onSubmitEditing={() => Keyboard.dismiss()}
                 style={[styles.input, inline && { flex: 1 }]}
               />
+              {inline ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Change world type, ${templates[base].name}`}
+                  onPress={() => Keyboard.dismiss()}
+                  style={styles.button}
+                >
+                  <Text style={styles.typeLabel}>{templates[base].name} ▾</Text>
+                </Pressable>
+              ) : (
+                <View
+                  accessibilityRole="radiogroup"
+                  accessibilityLabel="World type"
+                  style={styles.selector}
+                >
+                  <Text style={[heading, styles.typeLabel]}>World type</Text>
+                  <View style={styles.row}>
+                    {(['hills', 'dungeons'] as const).map((id) => {
+                      const template = templates[id];
+                      const selected = base === id;
+                      return (
+                        <Pressable
+                          key={id}
+                          disabled={busy}
+                          accessibilityRole="radio"
+                          accessibilityState={{ checked: selected }}
+                          accessibilityLabel={template.name}
+                          accessibilityHint={template.detail}
+                          onPress={() => setBase(id)}
+                          style={[styles.template, selected && styles.selectedTemplate]}
+                        >
+                          <View style={styles.templateHeader}>
+                            <Image source={template.icon} style={styles.templateIcon} />
+                            <View style={[styles.radio, selected && styles.checked]}>
+                              {selected && <View style={styles.dot} />}
+                            </View>
+                          </View>
+                          <Text style={[heading, styles.typeLabel]}>{template.name}</Text>
+                          <Text style={styles.description}>{template.detail}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              )}
               {error ? <Text style={styles.error}>{error}</Text> : null}
               <View style={[styles.row, inline && { width: 270 }]}>
                 <Pressable
@@ -457,13 +514,44 @@ const styles = StyleSheet.create({
   dialogArea: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 6 },
   dialog: {
     width: '100%',
-    maxWidth: 390,
+    maxWidth: 440,
     paddingHorizontal: 18,
     paddingVertical: 10,
     gap: 8,
     backgroundColor: '#1e2c31',
     borderRadius: 16,
   },
+  selector: { gap: 6, marginBottom: 3 },
+  template: {
+    flex: 1,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: '#132026',
+    borderWidth: 1.5,
+    borderColor: '#46595f',
+    gap: 3,
+  },
+  selectedTemplate: { backgroundColor: '#2b4034', borderColor: '#bef47b' },
+  templateHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 2,
+  },
+  templateIcon: { width: 34, height: 34 },
+  radio: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    borderWidth: 1.5,
+    borderColor: '#86989b',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checked: { borderColor: '#bef47b' },
+  dot: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#bef47b' },
+  typeLabel: { fontSize: 15, color: '#fafaf1' },
+  description: { fontSize: 12, color: '#c2d2d2' },
   input: {
     minHeight: 48,
     borderRadius: 9,
