@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import { useCallback, useEffect, useRef } from 'react';
 import { requireOptionalNativeModule } from 'expo';
 import type { AudioPlayer } from 'expo-audio';
@@ -27,7 +28,8 @@ const sounds = {
   },
 };
 export function useAnimalSounds(paused: boolean) {
-  const pool = useRef<{ player: AudioPlayer; until: number }[]>([]);
+  const pool = useRef<{ player: AudioPlayer; until: number; source: number }[]>([]);
+  const nextStep = useRef(0);
   const muted = useRef(paused);
   useEffect(() => {
     muted.current = paused;
@@ -41,19 +43,45 @@ export function useAnimalSounds(paused: boolean) {
     [],
   );
   return useCallback<Voice>((kind, event, gain) => {
-    if (muted.current || !requireOptionalNativeModule('ExpoAudio')) return;
+    if (muted.current) return;
     const now = Date.now();
-    let slot = pool.current.find((s) => s.until < now && !s.player.playing);
-    if (!slot && pool.current.length >= limits.voices) return;
     const sound = sounds[kind][event];
+    const android = Platform.OS === 'android';
+    // Avoid starting many overlapping AudioTracks for a herd's footsteps.
+    if (android && event === 'step') {
+      if (gain * sound.volume < 0.04 || now < nextStep.current) return;
+      nextStep.current = now + 250;
+    }
+    if (!requireOptionalNativeModule('ExpoAudio')) return;
+    const available = (s: (typeof pool.current)[number]) => s.until < now && !s.player.playing;
+    let slot = android
+      ? pool.current.find((s) => s.source === sound.source && available(s))
+      : undefined;
+    const replay = !!slot;
+    if (!slot && (!android || pool.current.length >= limits.voices))
+      slot = pool.current.find(available);
+    if (!slot && pool.current.length >= limits.voices) return;
     if (!slot) {
       const audio: typeof import('expo-audio') = require('expo-audio');
-      slot = { player: audio.createAudioPlayer(sound.source), until: 0 };
+      slot = { player: audio.createAudioPlayer(sound.source), until: 0, source: sound.source };
       pool.current.push(slot);
-    } else slot.player.replace(sound.source);
+    } else if (!replay) {
+      slot.player.replace(sound.source);
+      slot.source = sound.source;
+    }
     slot.until = now + 150;
     slot.player.volume = sound.volume * gain;
     slot.player.setPlaybackRate(sound.rate);
-    slot.player.play();
+    if (replay) {
+      const current = slot;
+      void current.player
+        .seekTo(0)
+        .then(() => {
+          if (!muted.current && pool.current.includes(current)) current.player.play();
+        })
+        .catch(() => {
+          /* The scene can close while seeking. */
+        });
+    } else slot.player.play();
   }, []);
 }
