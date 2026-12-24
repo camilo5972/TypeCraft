@@ -13,6 +13,21 @@ import {
 import type { WorldRecord } from '../storage/worldDatabase.ts';
 import type { Animal, Voice } from './animals.ts';
 
+export function cleanNickname(value: unknown) {
+  if (typeof value !== 'string') return '';
+  const name = value.trim().replace(/ +/g, ' ');
+  return /^[\p{L}\p{N}][\p{L}\p{M}\p{N} _.-]{0,15}$/u.test(name) ? name : '';
+}
+export const skinNames = {
+  miner: 'Forge Miner',
+  scout: 'Forest Scout',
+  guardian: 'Crystal Guardian',
+} as const;
+export type Skin = keyof typeof skinNames;
+export function skinId(value: unknown): Skin {
+  return value === 'scout' || value === 'guardian' ? value : 'miner';
+}
+export const MAX_PLAYERS = 4;
 export type Role = 'host' | 'guest';
 export const actions = [
   'startBreaking',
@@ -23,7 +38,14 @@ export const actions = [
   'door',
 ] as const;
 export type Action = (typeof actions)[number];
-export type Edit = { x: number; y: number; z: number; block: BlockId; byGuest?: boolean };
+export type Edit = {
+  x: number;
+  y: number;
+  z: number;
+  block: BlockId;
+  byGuest?: boolean;
+  author?: number;
+};
 export type Actor = Pick<
   Animal,
   | 'kind'
@@ -40,8 +62,14 @@ export type Actor = Pick<
   | 'grazing'
   | 'flash'
   | 'lift'
->;
+> & { id?: number };
 export interface Packet {
+  connected?: number;
+  roster?: number[];
+  source?: number;
+  target?: number;
+  departed?: number;
+  players?: { id: number; pose: PlayerPose }[];
   pose: PlayerPose;
   action?: Action;
   edits?: Edit[];
@@ -77,6 +105,7 @@ function validPose(p: PlayerPose) {
 }
 function validActor(a: Actor) {
   return (
+    (a.id === undefined || (Number.isSafeInteger(a.id) && a.id > 0)) &&
     ['pig', 'sheep', 'chicken'].includes(a.kind) &&
     position(a) &&
     [a.yaw, a.hp, a.phase, a.gait, a.head, a.jump, a.fall, a.grazing, a.flash, a.lift].every(
@@ -87,6 +116,37 @@ function validActor(a: Actor) {
 // Only the host may publish edits and actors. Guest requests go through the game's raycast.
 export function readPacket(line: string, role: Role): Packet {
   const p: Packet = JSON.parse(line);
+  if (
+    p.connected !== undefined &&
+    (role === 'host' ||
+      !Number.isInteger(p.connected) ||
+      p.connected < 1 ||
+      p.connected > MAX_PLAYERS)
+  )
+    throw Error('Invalid player count');
+  if (
+    p.roster !== undefined &&
+    (role === 'host' ||
+      !Array.isArray(p.roster) ||
+      p.roster.length !== p.connected ||
+      p.roster[0] !== 0 ||
+      !p.roster.every(
+        (id, i) =>
+          Number.isInteger(id) && id >= 0 && id < MAX_PLAYERS && p.roster?.indexOf(id) === i,
+      ))
+  )
+    throw Error('Invalid roster');
+  if (p.source !== undefined || p.target !== undefined || p.departed !== undefined) throw Error();
+  if (
+    p.players !== undefined &&
+    (role === 'host' ||
+      !Array.isArray(p.players) ||
+      p.players.length > MAX_PLAYERS - 1 ||
+      !p.players.every(
+        (v) => Number.isInteger(v.id) && v.id > 0 && v.id < MAX_PLAYERS && validPose(v.pose),
+      ))
+  )
+    throw Error();
   if (!validPose(p.pose)) throw Error('Invalid position');
   if (role === 'host') {
     if (
@@ -118,7 +178,10 @@ export function readPacket(line: string, role: Role): Packet {
             e.block <= Block.Campfire,
         ))) ||
     (p.animals !== undefined &&
-      (!Array.isArray(p.animals) || p.animals.length > 100 || !p.animals.every(validActor)))
+      (!Array.isArray(p.animals) ||
+        p.animals.length > 100 ||
+        !p.animals.every(validActor) ||
+        new Set(p.animals.map((a, i) => a.id ?? -(i + 1))).size !== p.animals.length))
   )
     throw Error('Invalid update');
   return p;

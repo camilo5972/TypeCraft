@@ -1,4 +1,5 @@
-import type { Packet, Role } from './game/multiplayer.ts';
+import type { FixedSynchronizable } from 'react-native-worklets';
+import type { Packet, Role, Skin } from './game/multiplayer.ts';
 import { createFlock } from './renderer/flock.ts';
 import { species, type Voice } from './game/animals.ts';
 import { createSky } from './renderer/sky.ts';
@@ -14,9 +15,16 @@ import {
   WOOL_TILE,
 } from './renderer/atlas.ts';
 import type { Frame, Surface } from '@typegpu/kit';
+import { AdaptiveResolution } from './renderer/resolution.ts';
 import { common, d, std, tgpu, type TgpuBuffer, type TgpuRoot, type VertexFlag } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
-import { Block, CHUNK_SIZE, type PlayerPose, type PersistedChunkEdits } from './domain/blocks.ts';
+import {
+  Block,
+  isSolid,
+  CHUNK_SIZE,
+  type PlayerPose,
+  type PersistedChunkEdits,
+} from './domain/blocks.ts';
 import type { ChunkEditSnapshot, WorldBase } from './domain/terrain.ts';
 import { VoxelWorld } from './domain/terrain.ts';
 import { GameSimulation } from './game/simulation.ts';
@@ -28,8 +36,14 @@ import {
   type TerrainMeshData,
 } from './renderer/terrainMesh.ts';
 
+export type NameTag = { showName: boolean; id: number; x: number; y: number };
 export interface SceneOptions {
+  cameraInput: { x: FixedSynchronizable<number>; y: FixedSynchronizable<number> } | undefined;
+  adaptiveResolution: boolean;
+  onTags: (tags: NameTag[]) => void;
   role: Role | undefined;
+  playerId: number | undefined;
+  skins: Skin[];
   onPacket: (packet: Packet) => void;
   animals: string | undefined;
   worldId: string;
@@ -66,7 +80,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
     options.hasStarted ? options.player : undefined,
     options.role === 'guest' ? '{"version":2,"animals":[]}' : options.animals,
   );
-  if (options.role) game.connect(options.role, options.onPacket);
+  if (options.role) game.connect(options.role, options.onPacket, options.playerId);
   let centerChunkX = Math.floor(game.pose.x / 16);
   let centerChunkZ = Math.floor(game.pose.z / 16);
 
@@ -233,6 +247,50 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
   const damageOpacity = root.createUniform(d.f32, 0);
   const pulsePeriod = 0.85;
   let action: ReturnType<GameSimulation['placeAction']> = 'Place';
+  const nearbyPlayers = new Set<number>();
+  let tagTimer = 0;
+  let hadTags = false;
+  function updateTags(dt: number) {
+    if (!game.players.size && !hadTags) return;
+    tagTimer -= dt;
+    if (tagTimer > 0) return;
+    tagTimer = 1 / 20;
+    for (const id of nearbyPlayers) if (!game.players.has(id)) nearbyPlayers.delete(id);
+    const tags: NameTag[] = [];
+    const m = viewProjectionArray;
+    for (const [id, p] of game.players) {
+      const { x, z } = p,
+        y = p.y + 1.96;
+      const dx = x - eye[0],
+        dy = p.y + 1.62 - eye[1],
+        dz = z - eye[2];
+      const distance = Math.hypot(dx, dy, dz);
+      // Separate thresholds keep labels stable while walking near the boundary.
+      if (distance <= 10) nearbyPlayers.add(id);
+      else if (distance >= 12) nearbyPlayers.delete(id);
+      const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (distance > 32 || w < 0.1) continue;
+      const u = 0.5 + (0.5 * (m[0] * x + m[4] * y + m[8] * z + m[12])) / w;
+      const v = 0.5 - (0.5 * (m[1] * x + m[5] * y + m[9] * z + m[13])) / w;
+      if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+      let blocked = false;
+      for (let step = 0.25; step < distance; step += 0.4) {
+        const t = step / distance;
+        const block = world.getBlock(
+          Math.floor(eye[0] + dx * t),
+          Math.floor(eye[1] + dy * t),
+          Math.floor(eye[2] + dz * t),
+        );
+        if (isSolid(block) && block !== Block.Glass) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) tags.push({ id, x: u, y: v, showName: nearbyPlayers.has(id) });
+    }
+    if (tags.length || hadTags) options.onTags(tags);
+    hadTags = tags.length > 0;
+  }
   let actionTimer = 0;
   let contactTime: number | undefined;
   let damageAlpha = 0;
@@ -579,6 +637,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
   }
 
   const initialCount = desiredChunkKeys().size;
+  const resolution = options.adaptiveResolution ? new AdaptiveResolution() : undefined;
+  const input = options.cameraInput;
+  let lastX = input?.x.getDirty() ?? 0,
+    lastY = input?.y.getDirty() ?? 0;
   let starting = true;
   rebuildVisibleChunks();
 
@@ -588,6 +650,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       if (starting) {
         prefetchNearbyChunks(10);
         if (visibleChunks.size < initialCount) return;
+      }
+      if (input) {
+        const x = input.x.getDirty(),
+          y = input.y.getDirty();
+        if (x !== lastX || y !== lastY) game.look(x - lastX, y - lastY);
+        lastX = x;
+        lastY = y;
       }
       const changes = game.tick(starting ? 0 : frame.dt);
       actionTimer -= frame.dt;
@@ -632,6 +701,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       }
       if (!starting) prefetchNearbyChunks(1.25);
 
+      // Resize before acquiring the color view so depth and color always match.
+      const ratio = starting ? undefined : resolution?.sample(frame.dt);
+      if (
+        ratio !== undefined &&
+        'setMaxPixelRatio' in surface &&
+        typeof surface.setMaxPixelRatio === 'function'
+      ) {
+        surface.setMaxPixelRatio(ratio);
+        if (__DEV__) console.log('[TypeCraft] Scene ratio', surface.pixelRatio);
+      }
       const colorView = surface.view(frame);
       const width = surface.width;
       const height = surface.height;
@@ -639,6 +718,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
       ensureDepthTexture(width, height);
       if (!depthView) return;
       const cameraDirection = updateCamera(width / height);
+      updateTags(frame.dt);
 
       const pass = frame.encoder.beginRenderPass({
         colorAttachments: {
@@ -666,7 +746,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
           }
         }
       }
-      flock.draw(pass, game.animals.active, dungeon ? 0.68 : 1, game.other, frame.dt);
+      flock.draw(
+        pass,
+        game.animals.active,
+        viewProjectionArray,
+        dungeon ? 0.68 : 1,
+        game.players,
+        options.skins,
+        frame.dt,
+      );
       const count = particles.update(frame.dt, projection[0], projection[5]);
       if (count > 0) {
         root.device.queue.writeBuffer(particleBuffer.buffer, 0, particles.vertices, 0, count * 8);

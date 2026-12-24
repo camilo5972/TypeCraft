@@ -7,11 +7,11 @@ export function inviteLink(code: string) {
   return invitePrefix + code;
 }
 
-// The scanner and the text field accept the same single-use invitation.
+// The scanner and the text field accept the same room invitation.
 export function joinCommand(invite: string) {
   const text = invite.trim();
   const code = text.startsWith(invitePrefix) ? text.slice(invitePrefix.length) : text;
-  const match = /^TC2-(online|(?:\d{1,3}\.){3}\d{1,3})-([a-f0-9]{64})-([a-f0-9]{64})$/.exec(code);
+  const match = /^TC3-(online|(?:\d{1,3}\.){3}\d{1,3})-([a-f0-9]{64})-([a-f0-9]{64})$/.exec(code);
   if (!match) return;
   const [, route, seed, key] = match;
   if (route !== 'online') {

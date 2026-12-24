@@ -1,3 +1,5 @@
+import { previews } from './skinPreviews.ts';
+import { cleanNickname, skinNames, type Skin } from './game/multiplayer.ts';
 import { Multiplayer, type MultiplayerProps } from './Multiplayer.tsx';
 import { Credits } from './Credits.tsx';
 import * as SplashScreen from 'expo-splash-screen';
@@ -23,6 +25,8 @@ import { SpaceGrotesk_700Bold } from '@expo-google-fonts/space-grotesk/700Bold';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   createWorld,
+  loadProfile,
+  saveProfile as persistProfile,
   deleteWorld,
   initializeWorldDatabase,
   listWorlds,
@@ -34,6 +38,7 @@ import {
 import type { WorldBase } from './domain/terrain.ts';
 
 import { templates } from './worldTemplates.ts';
+
 function makeSeed() {
   return Math.floor(Math.random() * 0x7fffffff);
 }
@@ -58,6 +63,43 @@ export function WorldsScreen({
   incoming,
   consumeInvite,
 }: MultiplayerProps & { onOpen: (world: WorldRecord) => void }) {
+  const [skin, setSkin] = useState<Skin>('miner');
+  const [choice, setChoice] = useState<Skin>('miner');
+  const [nickname, setNickname] = useState('');
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    void loadProfile()
+      .then((value) => {
+        if (mounted) {
+          setNickname(value.nickname);
+          setSkin(value.skin);
+        }
+      })
+      .catch(() => {
+        if (mounted) Alert.alert('Could not load profile');
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+  async function saveProfile() {
+    if (saving || draft === null) return;
+    const value = cleanNickname(draft);
+    if (draft.trim() && !value) return;
+    setSaving(true);
+    try {
+      await persistProfile(value, choice);
+      setSkin(choice);
+      setNickname(value);
+      setDraft(null);
+    } catch {
+      Alert.alert('Could not save profile', 'Please try again.');
+    } finally {
+      setSaving(false);
+    }
+  }
   const [worlds, setWorlds] = useState<WorldRecord[]>([]);
   const [base, setBase] = useState<WorldBase>('hills');
   const [name, setName] = useState('');
@@ -112,7 +154,6 @@ export function WorldsScreen({
       'Delete World',
       `“${world.name}” and its saved builds will be deleted. This action cannot be undone.\n\nSeed ${world.seed}`,
       [
-        { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
@@ -124,6 +165,7 @@ export function WorldsScreen({
               );
           },
         },
+        { text: 'Cancel', style: 'cancel' },
       ],
     );
   }
@@ -163,6 +205,8 @@ export function WorldsScreen({
   const dense = compact || worlds.length > 2;
   const coverPadding = Math.max(insets.left + 8, compact ? 14 : 32);
   const coverWidth = Math.max(Math.round(width * 0.32), 2 * coverPadding + 128);
+  const [profileWidth, setProfileWidth] = useState(0);
+  const profileInset = Math.max(coverWidth * 0.1, insets.left + 8);
   function deleteButton(world: WorldRecord) {
     return (
       <Pressable
@@ -229,7 +273,35 @@ export function WorldsScreen({
             TypeCraft
           </Text>
           <View style={{ flex: 1 }} />
+          <View
+            style={{
+              marginHorizontal: -coverPadding,
+              paddingLeft: profileInset,
+              paddingRight: coverWidth * 0.1,
+              alignItems: 'flex-start',
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Edit nickname and skin"
+              onLayout={({ nativeEvent }) => setProfileWidth(nativeEvent.layout.width)}
+              style={[
+                styles.profile,
+                { left: Math.max(0, (coverWidth - profileWidth) / 2 - profileInset) },
+              ]}
+              onPress={() => {
+                setChoice(skin);
+                setDraft(nickname);
+              }}
+            >
+              <Image source={previews[skin]} style={{ width: 20, height: 32 }} />
+              <Text style={[heading, styles.nickname]}>{nickname || 'Set nickname'}</Text>
+              <Text style={styles.pencil}>✎</Text>
+            </Pressable>
+          </View>
           <Multiplayer
+            nickname={nickname}
+            skin={skin}
             worlds={worlds}
             incoming={incoming}
             consumeInvite={consumeInvite}
@@ -329,6 +401,87 @@ export function WorldsScreen({
         )}
       </View>
       <Modal
+        transparent
+        visible={draft !== null}
+        supportedOrientations={['landscape']}
+        onRequestClose={() => {
+          if (!saving) setDraft(null);
+        }}
+      >
+        <KeyboardAvoidingView
+          style={styles.overlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <ScrollView contentContainerStyle={styles.dialogArea} keyboardShouldPersistTaps="handled">
+            <View style={styles.dialog}>
+              <Text style={[heading, styles.name]}>Player profile</Text>
+              <Text style={styles.meta}>Your nickname and skin are visible to other players.</Text>
+              <TextInput
+                style={styles.input}
+                value={draft ?? ''}
+                placeholder="Nickname"
+                placeholderTextColor="#a1b5b7"
+                accessibilityLabel="Nickname"
+                autoCorrect={false}
+                autoCapitalize="none"
+                maxLength={16}
+                editable={!saving}
+                onChangeText={setDraft}
+                onSubmitEditing={() => void saveProfile()}
+              />
+              <View style={styles.row}>
+                {(Object.keys(skinNames) as Skin[]).map((id) => (
+                  <Pressable
+                    key={id}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: choice === id }}
+                    accessibilityLabel={skinNames[id]}
+                    disabled={saving}
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setChoice(id);
+                    }}
+                    style={[styles.skinCard, choice === id && styles.selectedTemplate]}
+                  >
+                    <Image source={previews[id]} style={{ width: 50, height: 80 }} />
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      style={[heading, styles.skinLabel, choice === id && { color: '#bef47b' }]}
+                    >
+                      {skinNames[id]}
+                    </Text>
+                    {choice === id && <Text style={styles.check}>✓</Text>}
+                  </Pressable>
+                ))}
+              </View>
+              {!!draft?.trim() && !cleanNickname(draft) && (
+                <Text style={styles.error}>
+                  Start with a letter or number. Only spaces, dots, underscores and hyphens are also
+                  allowed.
+                </Text>
+              )}
+              <View style={styles.row}>
+                <Pressable
+                  style={[styles.button, styles.primary, { flex: 1 }]}
+                  disabled={saving || (!!draft?.trim() && !cleanNickname(draft))}
+                  onPress={() => void saveProfile()}
+                >
+                  <Text style={[styles.label, styles.dark]}>Save</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.button, { flex: 1 }]}
+                  disabled={saving}
+                  onPress={() => setDraft(null)}
+                >
+                  <Text style={styles.label}>Cancel</Text>
+                </Pressable>
+              </View>
+            </View>
+          </ScrollView>
+        </KeyboardAvoidingView>
+      </Modal>
+      <Modal
         visible={composerVisible}
         transparent
         animationType="fade"
@@ -419,18 +572,6 @@ export function WorldsScreen({
                 <Pressable
                   accessibilityRole="button"
                   disabled={busy}
-                  style={[styles.button, styles.details]}
-                  onPress={() => {
-                    setError('');
-                    setName('');
-                    setComposerVisible(false);
-                  }}
-                >
-                  <Text style={[heading, styles.label]}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
                   style={[styles.button, styles.primary, styles.details]}
                   onPress={() => void handleCreate()}
                 >
@@ -439,6 +580,18 @@ export function WorldsScreen({
                   ) : (
                     <Text style={[heading, styles.label, styles.dark]}>Create & Play</Text>
                   )}
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  style={[styles.button, styles.details]}
+                  onPress={() => {
+                    setError('');
+                    setName('');
+                    setComposerVisible(false);
+                  }}
+                >
+                  <Text style={[heading, styles.label]}>Cancel</Text>
                 </Pressable>
               </View>
             </View>
@@ -465,6 +618,32 @@ const styles = StyleSheet.create({
     backgroundImage:
       'linear-gradient(180deg, rgba(2,18,24,0.68) 0%, rgba(2,18,24,0) 30%, rgba(2,18,24,0) 44%, rgba(3,22,26,0.85) 78%, rgba(3,22,26,1) 100%)',
   },
+  skinCard: {
+    flex: 1,
+    padding: 6,
+    alignItems: 'center',
+    gap: 3,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#486063',
+    backgroundColor: '#102326',
+  },
+  skinLabel: { color: '#fffce9', fontSize: 13 },
+  check: { position: 'absolute', right: 7, top: 4, color: '#bef47b', fontWeight: '800' },
+  profile: {
+    maxWidth: '100%',
+    paddingVertical: 6,
+    flexDirection: 'row',
+    gap: 5,
+    backgroundColor: '#071b1ddb',
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: 10,
+  },
+  pencil: { color: '#bef47b', fontSize: 14 },
+  nickname: { textAlign: 'center', flexShrink: 1, fontSize: 14, color: '#bef47b' },
   brand: {
     textAlign: 'center',
     fontSize: 24,

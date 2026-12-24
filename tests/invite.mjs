@@ -11,7 +11,7 @@ prepareZXingModule({
 });
 const seed = randomBytes(32).toString('hex');
 const key = randomBytes(32).toString('hex');
-const code = (route) => 'TC2-' + route + '-' + seed + '-' + key;
+const code = (route) => 'TC3-' + route + '-' + seed + '-' + key;
 for (const route of ['online', '192.168.100.254', '10.0.0.1', '172.16.0.2']) {
   const raw = code(route);
   const link = inviteLink(raw);

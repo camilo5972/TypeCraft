@@ -92,9 +92,9 @@ export class Animals {
 
   private plans = 0;
   onSound: Voice = () => {};
-  onRemoteSound: Voice = () => {};
+  onRemoteSound: (id: number, ...voice: Parameters<Voice>) => void = () => {};
   private listener: PlayerPose | undefined;
-  private remoteListener: PlayerPose | undefined;
+  private listeners: ReadonlyMap<number, PlayerPose> | undefined;
   onDeath: (animal: Animal, drops: readonly string[]) => void = () => {};
   onDust: (animal: Animal) => void = () => {};
   constructor(
@@ -228,7 +228,8 @@ export class Animals {
       if (gain > 0.03) emit(a.kind, sound, gain * gain);
     };
     play(this.listener, this.onSound);
-    play(this.remoteListener, this.onRemoteSound);
+    if (this.listeners)
+      for (const [id, p] of this.listeners) play(p, (...args) => this.onRemoteSound(id, ...args));
   }
 
   hit(a: Animal, player?: PlayerPose) {
@@ -517,47 +518,96 @@ export class Animals {
     }
   }
 
+  // Session IDs stay stable as animals enter and leave each guest's view.
+  private actorIds = new WeakMap<Animal, number>();
+  private nextActorId = 1;
+  private previews = new Map<number, { view: Animal; target: Animal }>();
+  private sinceSync = 0;
+
   nearby(player: PlayerPose): Actor[] {
     return this.all
       .filter((a) => distance(a, player) < 40)
-      .map(({ kind, x, y, z, yaw, hp, phase, gait, head, jump, fall, grazing, flash, lift }) => ({
-        kind,
-        x,
-        y,
-        z,
-        yaw,
-        hp,
-        phase,
-        gait,
-        head,
-        jump,
-        fall,
-        grazing,
-        flash,
-        lift,
-      }));
-  }
-  sync(actors: Actor[], player: PlayerPose) {
-    this.all = actors.map((a) => ({
-      ...wake({ ...a, herd: 0, recovery: 0 }),
-      ...a,
-      distance: distance(a, player),
-    }));
-    this.active = this.all;
+      .map((a) => {
+        let id = this.actorIds.get(a);
+        if (id === undefined) {
+          id = this.nextActorId++;
+          this.actorIds.set(a, id);
+        }
+        const { kind, x, y, z, yaw, hp, phase, gait, head, jump, fall, grazing, flash, lift } = a;
+        return { id, kind, x, y, z, yaw, hp, phase, gait, head, jump, fall, grazing, flash, lift };
+      });
   }
 
-  tick(dt: number, player: PlayerPose, other?: PlayerPose) {
+  sync(actors: Actor[], player: PlayerPose) {
+    const next = new Map<number, { view: Animal; target: Animal }>();
+    this.sinceSync = 0;
+    // Reuse the two copies per animal, even when the host changes their order.
+    this.all.length = this.active.length = actors.length;
+    for (let i = 0; i < actors.length; i++) {
+      const a = actors[i];
+      const key = a.id ?? -(i + 1);
+      let pair = this.previews.get(key);
+      if (!pair || pair.view.kind !== a.kind) {
+        const target = {
+          ...wake({ ...a, herd: 0, recovery: 0 }),
+          ...a,
+          distance: distance(a, player),
+        };
+        pair = { target, view: { ...target } };
+      } else {
+        const { target, view } = pair;
+        Object.assign(target, a);
+        target.distance = distance(a, player);
+        if (distance(view, a) >= 3 || Math.abs(view.y - a.y) >= 3) Object.assign(view, target);
+        view.hp = a.hp;
+        view.flash = a.flash;
+      }
+      next.set(key, pair);
+      this.all[i] = pair.target;
+      this.active[i] = pair.view;
+    }
+    this.previews = next;
+  }
+
+  animateGuest(dt: number, player: PlayerPose) {
+    this.sinceSync += dt;
+    const blend = 1 - Math.exp(-dt * 12);
+    for (let i = 0; i < this.active.length; i++) {
+      const view = this.active[i],
+        target = this.all[i];
+      view.x += (target.x - view.x) * blend;
+      view.y += (target.y - view.y) * blend;
+      view.z += (target.z - view.z) * blend;
+      view.head += (target.head - view.head) * blend;
+      view.jump += (target.jump - view.jump) * blend;
+      view.fall += (target.fall - view.fall) * blend;
+      view.grazing += (target.grazing - view.grazing) * blend;
+      view.lift += (target.lift - view.lift) * blend;
+      const turn = target.yaw - view.yaw;
+      view.yaw +=
+        (Math.abs(turn) <= Math.PI ? turn : Math.atan2(Math.sin(turn), Math.cos(turn))) * blend;
+      view.distance = distance(view, player);
+      view.flash = Math.max(0, view.flash - dt);
+      // Free-run the animation clock, correcting drift without rewinding on late packets.
+      const drift = target.phase + this.sinceSync - view.phase;
+      view.phase += dt * (1 + Math.max(-0.2, Math.min(0.2, drift)));
+      view.gait += ((this.sinceSync < 0.45 ? target.gait : 0) - view.gait) * blend;
+    }
+  }
+
+  tick(dt: number, player: PlayerPose, others?: ReadonlyMap<number, PlayerPose>) {
     this.listener = player;
-    this.remoteListener = other;
+    this.listeners = others;
     this.refresh -= dt;
     if (this.refresh <= 0) {
       this.active = this.all.filter((a) => {
         a.distance = Math.hypot(a.x - player.x, a.z - player.z, a.y - player.y);
-        if (other)
-          a.distance = Math.min(
-            a.distance,
-            Math.hypot(a.x - other.x, a.z - other.z, a.y - other.y),
-          );
+        if (others)
+          for (const other of others.values())
+            a.distance = Math.min(
+              a.distance,
+              Math.hypot(a.x - other.x, a.z - other.z, a.y - other.y),
+            );
         return a.distance <= limits.far;
       });
       this.active.sort((a, b) => a.distance - b.distance);
@@ -571,12 +621,11 @@ export class Animals {
       const detailed = i < limits.detailed && a.distance <= limits.near;
       a.elapsed += dt;
       if (!detailed && a.elapsed < 0.2) continue;
-      this.update(
-        a,
-        a.elapsed,
-        other && distance(a, other) < distance(a, player) ? other : player,
-        detailed,
-      );
+      let closest = player;
+      if (others)
+        for (const other of others.values())
+          if (distance(a, other) < distance(a, closest)) closest = other;
+      this.update(a, a.elapsed, closest, detailed);
       a.elapsed = 0;
     }
   }

@@ -28,16 +28,19 @@ function send(stream, line) {
 }
 
 module.exports = function start({ ipc }) {
-  let listener, peer, timer, dht;
-  let connected = false,
-    stopped = false,
-    hosting = false;
-  let lastActivity = Date.now();
+  let listener, timer, dht;
+  let stopped = false,
+    hosting = false,
+    locked = false,
+    capacity = 1,
+    token;
+  const peers = new Map();
+  const pending = new Set();
   function stop() {
     if (stopped) return;
     stopped = true;
     clearInterval(timer);
-    peer?.destroy();
+    for (const socket of [...peers.values(), ...pending]) socket.destroy();
     if (dht) void dht.destroy({ force: true }).catch(() => {});
     else if (listener?.listening) listener.close();
   }
@@ -47,51 +50,71 @@ module.exports = function start({ ipc }) {
   }
   function attach(socket, expected) {
     socket.on('error', () => socket.destroy());
-    if (stopped || peer) return socket.destroy();
-    peer = socket;
-    lastActivity = Date.now();
+    if (stopped || locked || pending.size >= capacity + 3) return socket.destroy();
+    pending.add(socket);
+    socket.on('drain', () => {
+      socket.congested = false;
+    });
+    let id;
+    socket.lastSeen = Date.now();
     socket.on('close', () => {
-      peer = null;
-      if (connected) finish('The other player disconnected.');
-      else if (!hosting) finish(unavailable);
+      pending.delete(socket);
+      if (stopped) return;
+      if (!hosting) return finish(id === undefined ? unavailable : 'The host disconnected.');
+      if (peers.get(id) === socket) {
+        peers.delete(id);
+        send(ipc, 'left ' + id);
+      }
     });
     readLines(socket, (line) => {
-      if (stopped || socket !== peer) return;
-      lastActivity = Date.now();
-      if (!connected) {
-        if (
-          !socket.remotePublicKey ||
-          !b4a.equals(socket.remotePublicKey, expected) ||
-          line !== (hosting ? 'typecraft/2' : 'ready')
-        )
-          return socket.destroy();
-        if (hosting) send(socket, 'ready');
-        connected = true;
-        send(ipc, 'connected');
+      if (stopped || socket.destroyed) return;
+      socket.lastSeen = Date.now();
+      if (id === undefined) {
+        // Each guest has a fresh transport identity. Only reveal the invite
+        // token after checking the host key on the encrypted stream.
+        if (!hosting) {
+          if (!socket.remotePublicKey || !b4a.equals(socket.remotePublicKey, expected))
+            return socket.destroy();
+          if (line === 'typecraft/3') return send(socket, 'join ' + token);
+          if (line === 'full') return finish('This room is full or already playing.');
+          if (line !== 'ready') return socket.destroy();
+          id = 0;
+        } else {
+          if (line !== 'join ' + token) return socket.destroy();
+          if (locked || peers.size >= capacity) return socket.end(b4a.from('full\n'));
+          id = 1;
+          while (peers.has(id)) id++;
+          send(socket, 'ready');
+        }
+        pending.delete(socket);
+        peers.set(id, socket);
+        send(ipc, 'connected ' + id);
         return;
       }
       if (line === 'ping') send(socket, 'pong');
-      else if (line.startsWith('data ')) send(ipc, line);
+      else if (line.startsWith('data ')) send(ipc, 'from ' + id + ' ' + line.slice(5));
       else if (line !== 'pong') socket.destroy();
     });
-    if (!hosting) send(socket, 'typecraft/2');
+    if (hosting) send(socket, 'typecraft/3');
   }
   async function connect(command) {
     const [op, mode, seed, key] = command.split(' ');
     hosting = op === 'host';
-    const guest = DHT.keyPair(b4a.from(seed, 'hex'));
-    const keys = hosting ? DHT.keyPair() : guest;
-    const remote = hosting ? guest.publicKey : b4a.from(key, 'hex');
+    token = seed;
+    if (hosting) capacity = Number(key) - 1;
+    const keys = DHT.keyPair();
+    const remote = hosting ? undefined : b4a.from(key, 'hex');
     const invite = (route) => {
       if (!stopped)
-        send(ipc, 'invite TC2-' + route + '-' + seed + '-' + b4a.toString(keys.publicKey, 'hex'));
+        send(ipc, 'invite TC3-' + route + '-' + seed + '-' + b4a.toString(keys.publicKey, 'hex'));
     };
     timer = setInterval(() => {
-      if (Date.now() - lastActivity > (connected ? 16000 : 45000)) {
-        if (!hosting || connected) return finish(unavailable);
-        peer?.destroy();
+      const now = Date.now();
+      for (const socket of pending) if (now - socket.lastSeen > 45000) socket.destroy();
+      for (const socket of peers.values()) {
+        if (now - socket.lastSeen > 16000) socket.destroy();
+        else send(socket, 'ping');
       }
-      if (connected && peer) send(peer, 'ping');
     }, 3000);
     if (mode === 'online') {
       // DHT nodes handle discovery and hole punching only. Never opt into blind relay.
@@ -101,8 +124,8 @@ module.exports = function start({ ipc }) {
       listener = dht.createServer(
         {
           relayThrough: null,
-          firewall: (publicKey, payload) =>
-            !!peer || !!payload.relayThrough || !b4a.equals(publicKey, remote),
+          firewall: (_, payload) =>
+            locked || !!payload.relayThrough || pending.size >= capacity + 3,
         },
         (socket) => attach(socket, remote),
       );
@@ -132,8 +155,16 @@ module.exports = function start({ ipc }) {
   }
   readLines(ipc, (line) => {
     if (stopped) return;
-    if (line.startsWith('data ')) {
-      if (connected && peer) send(peer, line);
+    if (line === 'lock') locked = true;
+    else if (line.startsWith('drop ')) peers.get(Number(line.slice(5)))?.destroy();
+    else if (line.startsWith('to ') || line.startsWith('sample ')) {
+      const sample = line.startsWith('sample ');
+      const begin = sample ? 7 : 3;
+      const end = line.indexOf(' ', begin);
+      const socket = peers.get(Number(line.slice(begin, end)));
+      if (!socket || socket.destroyed || (sample && socket.congested)) return;
+      if (socket.write(b4a.from('data ' + line.slice(end + 1) + '\n')) === false)
+        socket.congested = true;
     } else if (!timer) void connect(line).catch(() => finish(unavailable));
   });
   return stop;

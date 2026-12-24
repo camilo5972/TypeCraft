@@ -1,3 +1,4 @@
+import { skinId, type Skin } from '../game/multiplayer.ts';
 import { open } from '@op-engineering/op-sqlite';
 import { createCollection } from '@tanstack/react-db';
 import {
@@ -76,6 +77,30 @@ export const chunksCollection = createCollection(
     schemaVersion: 1,
   }),
 );
+
+const profiles = createCollection(
+  persistedCollectionOptions<{ id: string; nickname: string; skin?: Skin }, string>({
+    id: 'typecraft-profile',
+    getKey: (profile) => profile.id,
+    persistence,
+    schemaVersion: 1,
+  }),
+);
+export async function loadProfile() {
+  await profiles.preload();
+  const profile = profiles.get('local');
+  return { nickname: profile?.nickname ?? '', skin: skinId(profile?.skin) };
+}
+export async function saveProfile(nickname: string, skin: Skin) {
+  await profiles.preload();
+  const tx = profiles.has('local')
+    ? profiles.update('local', (draft) => {
+        draft.nickname = nickname;
+        draft.skin = skin;
+      })
+    : profiles.insert({ id: 'local', nickname, skin });
+  await tx.when('settled');
+}
 
 let ready: Promise<void> | undefined;
 let writeQueue = Promise.resolve();

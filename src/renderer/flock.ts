@@ -1,36 +1,26 @@
+import { skinModels } from './skins.ts';
+import { MAX_PLAYERS, type Skin } from '../game/multiplayer.ts';
 import type { PlayerPose } from '../domain/blocks.ts';
 import { pigParts } from './pig.ts';
 import { chickenParts } from './chicken.ts';
 import { d, tgpu, std, type TgpuRoot, type TgpuRenderPass, type TgpuUniform } from 'typegpu';
 import { sheepParts } from '../domain/sheep.ts';
-import { sheepTile, RED_TILE, GOLD_TILE, EYE_TILE, WOOL_TILE, HOOF_TILE } from './atlas.ts';
+import { sheepTile } from './atlas.ts';
 import { FACES, TRIANGLE_ORDER, UVS } from './terrainMesh.ts';
 import { limits, type Animal } from '../game/animals.ts';
 
-// A red expedition jacket, gold helmet and a dark visor, in sixteenths of a block.
-const explorer = [
-  [4, 10, 6, 12, 21, 10, 0, RED_TILE],
-  [4, 10, 5.9, 12, 12, 10.1, 0, EYE_TILE],
-  [4, 21, 4, 12, 29, 12, 0, GOLD_TILE],
-  [4.5, 23, 12, 11.5, 26, 12.3, 0, EYE_TILE],
-  [5, 25, 12.3, 7, 26, 12.4, 0, WOOL_TILE],
-  [5, 13, 4, 11, 20, 6, 0, HOOF_TILE],
-  [1, 12, 6, 4, 21, 10, 0, RED_TILE],
-  [12, 12, 6, 15, 21, 10, 0, RED_TILE],
-  [1, 10, 6, 4, 12, 10, 0, GOLD_TILE],
-  [12, 10, 6, 15, 12, 10, 0, GOLD_TILE],
-  [4, 2, 6, 7.9, 10, 10, 0, HOOF_TILE],
-  [8.1, 2, 6, 12, 10, 10, 0, HOOF_TILE],
-  [4, 0, 6, 7.9, 2, 11, 0, EYE_TILE],
-  [8.1, 0, 6, 12, 2, 11, 0, EYE_TILE],
-] as const;
 const models = [
   { kind: 'sheep', parts: sheepParts, stride: 1 },
   { kind: 'chicken', parts: chickenParts, stride: 1.5 },
   { kind: 'pig', parts: pigParts, stride: 0.9 },
-  { kind: 'player', parts: explorer, stride: 1 },
+  ...Object.entries(skinModels).map(([skin, parts]) => ({
+    kind: 'player' as const,
+    parts,
+    stride: 1,
+    skin,
+  })),
 ] as const;
-function model() {
+function buildMesh() {
   const data: number[] = [];
   const parts: readonly (readonly number[])[] = models.flatMap<readonly number[]>((m) => m.parts);
   parts.forEach((bounds, index) => {
@@ -72,17 +62,20 @@ export function createFlock(
     d.disarrayOf(d.unstruct({ pose: d.float32x4, motion: d.float32x4, expression: d.float32x4 })),
     'instance',
   );
-  const data = model();
-  const batches = models.map(({ kind, parts, stride }) => ({
-    kind,
-    stride,
-    vertices: parts.length * FACES.length * TRIANGLE_ORDER.length,
+  const data = buildMesh();
+  const batches = models.map((model) => ({
+    kind: model.kind,
+    skin: 'skin' in model ? model.skin : undefined,
+    stride: model.stride,
+    vertices: model.parts.length * FACES.length * TRIANGLE_ORDER.length,
     count: 0,
   }));
   const mesh = root.createBuffer(shape.schemaForCount(data.length / 8)).$usage('vertex');
   root.device.queue.writeBuffer(mesh.buffer, 0, data);
-  const actors = root.createBuffer(layout.schemaForCount(limits.population + 1)).$usage('vertex');
-  const records = new Float32Array((limits.population + 1) * 12);
+  const actors = root
+    .createBuffer(layout.schemaForCount(limits.population + MAX_PLAYERS - 1))
+    .$usage('vertex');
+  const records = new Float32Array((limits.population + MAX_PLAYERS - 1) * 12);
   const vertex = tgpu.vertexFn({
     in: { local: d.vec4f, material: d.vec4f, pose: d.vec4f, motion: d.vec4f, expression: d.vec4f },
     out: { position: d.builtin.position, uv: d.vec2f, shade: d.vec3f, blink: d.f32 },
@@ -92,7 +85,18 @@ export function createFlock(
     let y = d.f32(local.y);
     let z = d.f32(local.z);
     const part = local.w;
-    if (part === -1) {
+    if (part <= -4) {
+      // Rigid cuboids rotate around the shoulder or hip, including trim and boots.
+      if (part < -4) {
+        const leg = part <= -7;
+        const pivot = std.select(d.f32(18.5), d.f32(9), leg) / 16;
+        const side = std.select(d.f32(1), d.f32(-1), part === -6 || part === -8);
+        const sine = std.select(expression.x, motion.x, leg) * side;
+        const cosine = std.select(expression.y, motion.y, leg);
+        y = pivot + (local.y - pivot) * cosine + local.z * sine;
+        z = local.z * cosine - (local.y - pivot) * sine;
+      }
+    } else if (part === -1) {
       const peck = expression.x * (0.78 + 0.22 * std.sin(expression.y * 15));
       const angle = motion.z;
       x = local.x * std.cos(angle) - (local.z - 0.18) * std.sin(angle);
@@ -154,52 +158,92 @@ export function createFlock(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     primitive: { cullMode: 'back' },
   });
-  let display: PlayerPose | undefined;
+  const displays = new Map<number, PlayerPose & { phase: number; gait: number }>();
   return {
     draw(
       pass: TgpuRenderPass,
       animals: Animal[],
+      camera: ArrayLike<number>,
       brightness: number,
-      other: PlayerPose | undefined,
+      players: ReadonlyMap<number, PlayerPose>,
+      skins: readonly Skin[],
       dt: number,
     ) {
       let n = 0;
       for (const batch of batches) {
         const { kind, stride } = batch;
-        batch.count = 0;
+        const start = n;
         if (kind === 'player') {
-          if (!other) {
-            display = undefined;
-            continue;
+          for (const id of displays.keys()) if (!players.has(id)) displays.delete(id);
+          for (const [id, other] of players) {
+            if ((skins[id] ?? 'miner') !== batch.skin) continue;
+            let display = displays.get(id);
+            if (!display) {
+              display = { ...other, phase: 0, gait: 0 };
+              displays.set(id, display);
+            }
+            const previousX = display.x,
+              previousZ = display.z;
+            const blend = 1 - Math.exp(-dt * 20);
+            for (const axis of ['x', 'y', 'z'] as const)
+              display[axis] += (other[axis] - display[axis]) * blend;
+            const { x, y, z } = display;
+            // Advance by rendered travel, limiting bursts from network corrections.
+            const distance = Math.min(Math.hypot(x - previousX, z - previousZ), 6 * dt);
+            const effort = Math.min(1, distance / Math.max(0.001, dt * 2.5));
+            display.gait += (effort - display.gait) * (1 - Math.exp(-dt * 12));
+            display.phase = (display.phase + (distance * Math.PI) / 0.92) % (2 * Math.PI);
+            const step = Math.sin(display.phase) * display.gait;
+            const leg = step * 0.65;
+            const arm = -Math.sin(display.phase - 0.16) * display.gait * 0.48;
+            const bob = 0.025 * display.gait * Math.cos(2 * display.phase);
+            records.set(
+              [
+                x,
+                y + bob,
+                z,
+                Math.PI - other.yaw,
+                Math.sin(leg),
+                Math.cos(leg),
+                0,
+                0,
+                Math.sin(arm),
+                Math.cos(arm),
+                0,
+                brightness,
+              ],
+              n,
+            );
+            n += 12;
           }
-          display ??= { ...other };
-          const blend = 1 - Math.exp(-dt * 20);
-          for (const axis of ['x', 'y', 'z'] as const)
-            display[axis] += (other[axis] - display[axis]) * blend;
-          const { x, y, z } = display;
-          batch.count = 1;
-          records.set([x, y, z, Math.PI - other.yaw, 0, 0, 0, 0, 0, 0, 0, brightness], n);
-          n += 12;
-          continue;
+        } else {
+          for (const a of animals) {
+            if (a.kind !== kind) continue;
+            if (a.hp <= 0 || a.distance > 36 || n >= limits.population * 12) continue;
+            // Conservative clip bounds for the whole animal, including lift and moving limbs.
+            const y = a.y + a.lift + 0.5;
+            const w = camera[3] * a.x + camera[7] * y + camera[11] * a.z + camera[15];
+            if (w < -2) continue;
+            const u = camera[0] * a.x + camera[4] * y + camera[8] * a.z + camera[12];
+            const v = camera[1] * a.x + camera[5] * y + camera[9] * a.z + camera[13];
+            if (Math.abs(u) > w + 4 || Math.abs(v) > w + 4) continue;
+            records[n++] = a.x;
+            records[n++] = a.y + a.lift;
+            records[n++] = a.z;
+            records[n++] = a.yaw;
+            records[n++] = a.phase * stride * (a.gait > 2 ? 15 : 8);
+            records[n++] = Math.min(1, a.gait);
+            records[n++] = Math.max(-0.8, Math.min(0.8, a.head));
+            records[n++] = a.jump || Math.min(1, a.fall / 5);
+            records[n++] =
+              kind === 'pig' ? a.grazing * (0.73 + 0.07 * Math.sin(a.phase * 9)) : a.grazing;
+            records[n++] = a.phase;
+            records[n++] = a.flash * 5;
+            records[n++] = brightness;
+          }
         }
-        for (const a of animals) {
-          if (a.kind !== kind) continue;
-          if (a.hp <= 0 || a.distance > 36 || n >= limits.population * 12) continue;
-          batch.count++;
-          records[n++] = a.x;
-          records[n++] = a.y + a.lift;
-          records[n++] = a.z;
-          records[n++] = a.yaw;
-          records[n++] = a.phase * stride * (a.gait > 2 ? 15 : 8);
-          records[n++] = Math.min(1, a.gait);
-          records[n++] = Math.max(-0.8, Math.min(0.8, a.head));
-          records[n++] = a.jump || Math.min(1, a.fall / 5);
-          records[n++] =
-            kind === 'pig' ? a.grazing * (0.73 + 0.07 * Math.sin(a.phase * 9)) : a.grazing;
-          records[n++] = a.phase;
-          records[n++] = a.flash * 5;
-          records[n++] = brightness;
-        }
+        // Only records written to the instance buffer advance the next model's offset.
+        batch.count = (n - start) / 12;
       }
       if (!n) return;
       root.device.queue.writeBuffer(actors.buffer, 0, records, 0, n);

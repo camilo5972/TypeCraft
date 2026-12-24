@@ -1,3 +1,4 @@
+import { MAX_PLAYERS } from './game/multiplayer.ts';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
@@ -18,7 +19,19 @@ function usePreviewSize() {
   return Math.max(138, Math.floor(Math.min(228, height * 0.92 - 92, width * 0.36)));
 }
 
-export function HostInvite({ code, cancel }: { code: string; cancel: () => void }) {
+export function HostInvite({
+  code,
+  cancel,
+  ids,
+  names,
+  start,
+}: {
+  code: string;
+  cancel: () => void;
+  ids: number[];
+  names: string[];
+  start: () => void;
+}) {
   const size = usePreviewSize();
   const link = inviteLink(code);
   const uri = useMemo(() => inviteQr(link), [link]);
@@ -32,8 +45,28 @@ export function HostInvite({ code, cancel }: { code: string; cancel: () => void 
         fadeDuration={0}
       />
       <View style={s.details}>
-        <Text style={s.title}>Waiting for one player…</Text>
-        <Text style={s.text}>On the other phone, open Join game and tap Scan QR code.</Text>
+        <Text style={s.title}>
+          Lobby · {ids.length} / {MAX_PLAYERS}
+        </Text>
+        <Text style={s.text}>
+          {names[0]} (host, you)
+          {ids
+            .slice(1)
+            .map((id) => '  ·  ' + names[id])
+            .join('')}
+        </Text>
+        {ids.length === 1 && <Text style={s.text}>Share this QR code with your friends.</Text>}
+        <Pressable
+          accessibilityRole="button"
+          disabled={ids.length < 2}
+          style={[s.primary, ids.length < 2 && { opacity: 0.45 }]}
+          onPress={start}
+        >
+          <Text style={s.dark}>Start game</Text>
+        </Pressable>
+        <Text style={s.text}>
+          {ids.length === MAX_PLAYERS ? 'Room full' : 'Anyone with this invite can join.'}
+        </Text>
         <Pressable
           accessibilityRole="button"
           style={s.primary}
@@ -49,7 +82,11 @@ export function HostInvite({ code, cancel }: { code: string; cancel: () => void 
           >
             <Text style={s.link}>{showCode ? 'Hide code' : 'Show code'}</Text>
           </Pressable>
-          <Pressable accessibilityRole="button" style={s.action} onPress={cancel}>
+          <Pressable
+            accessibilityRole="button"
+            style={[s.action, { marginLeft: 'auto' }]}
+            onPress={cancel}
+          >
             <Text style={s.link}>Cancel</Text>
           </Pressable>
         </View>

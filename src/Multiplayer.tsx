@@ -20,7 +20,7 @@ import { HostInvite, InviteScanner } from './InviteQR.tsx';
 import { joinCommand } from './invite.ts';
 import { Match, hostCommand } from './Match.ts';
 import { listWorldChunks, type WorldRecord } from './storage/worldDatabase.ts';
-import type { SharedWorld } from './game/multiplayer.ts';
+import { MAX_PLAYERS, type Skin, type SharedWorld } from './game/multiplayer.ts';
 
 export type MultiplayerProps = {
   incoming: string | undefined;
@@ -30,11 +30,13 @@ export type MultiplayerProps = {
 };
 export function Multiplayer({
   worlds,
+  nickname,
+  skin,
   onPlay,
   onDisconnect,
   incoming,
   consumeInvite,
-}: MultiplayerProps & { worlds: WorldRecord[] }) {
+}: MultiplayerProps & { worlds: WorldRecord[]; nickname: string; skin: Skin }) {
   const insets = useSafeAreaInsets();
   const { width, height, fontScale } = useWindowDimensions();
   const compact = height - insets.top - insets.bottom < 370;
@@ -44,6 +46,7 @@ export function Multiplayer({
   const [joining, setJoining] = useState(false);
   const [code, setCode] = useState('');
   const [invite, setInvite] = useState('');
+  const [room, setRoom] = useState({ ids: [0], self: 0, names: [nickname || 'Player 1'] });
   const [busy, setBusy] = useState('');
   const [scanning, setScanning] = useState(false);
   const [scanned, setScanned] = useState('');
@@ -72,6 +75,7 @@ export function Multiplayer({
     attempt.current++;
     pending.current?.close();
     pending.current = null;
+    setRoom({ ids: [0], self: 0, names: [nickname || 'Player 1'] });
     setBusy('');
     setInvite('');
     setError('');
@@ -115,7 +119,13 @@ export function Multiplayer({
       if (id !== attempt.current) return;
       let playing = false;
       const match = new Match(shared, {
+        nickname,
+        skin,
         invite: setInvite,
+        lobby: (ids, self, names) => {
+          setRoom({ ids, self, names });
+          if (self) setBusy('Waiting for the host…');
+        },
         syncing: () => {
           setInvite('');
           setBusy('Syncing world…');
@@ -189,6 +199,7 @@ export function Multiplayer({
             <View
               style={[
                 styles.panel,
+                !!offer && styles.confirmPanel,
                 {
                   maxHeight: Math.min(
                     height * 0.96,
@@ -228,13 +239,10 @@ export function Multiplayer({
                 ) : offer ? (
                   <>
                     <Text style={[styles.text, styles.confirmText]}>
-                      {offer.includes('TC2-online-') ? 'Online' : 'Wi-Fi only'} · Only join a host
+                      {offer.includes('TC3-online-') ? 'Online' : 'Wi-Fi only'} · Only join a host
                       you trust. Changes are saved on their device.
                     </Text>
                     <View style={styles.row}>
-                      <Pressable accessibilityRole="button" onPress={close} style={styles.exit}>
-                        <Text style={styles.link}>Cancel</Text>
-                      </Pressable>
                       <Pressable
                         accessibilityRole="button"
                         style={[styles.primary, { flex: 1 }]}
@@ -242,14 +250,44 @@ export function Multiplayer({
                       >
                         <Text style={styles.dark}>Join game</Text>
                       </Pressable>
+                      <Pressable accessibilityRole="button" onPress={close} style={styles.exit}>
+                        <Text style={styles.link}>Cancel</Text>
+                      </Pressable>
                     </View>
                   </>
                 ) : invite ? (
-                  <HostInvite code={invite} cancel={cancel} />
+                  <HostInvite
+                    code={invite}
+                    cancel={cancel}
+                    ids={room.ids}
+                    names={room.names}
+                    start={() => pending.current?.beginGame()}
+                  />
                 ) : busy ? (
                   <>
                     <Text style={styles.text}>{busy}</Text>
-                    <Pressable onPress={cancel} style={styles.exit}>
+                    {room.self !== 0 && (
+                      <>
+                        <Text style={styles.prompt}>
+                          Lobby · {room.ids.length} / {MAX_PLAYERS}
+                        </Text>
+                        <Text style={styles.secondary}>
+                          {room.ids
+                            .map(
+                              (id) =>
+                                room.names[id] +
+                                (id === 0 ? ' (host)' : '') +
+                                (id === room.self ? ' (you)' : ''),
+                            )
+                            .join('  ·  ')}
+                        </Text>
+                      </>
+                    )}
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={cancel}
+                      style={[styles.exit, { alignSelf: 'flex-end' }]}
+                    >
                       <Text style={styles.link}>Cancel</Text>
                     </Pressable>
                   </>
@@ -403,7 +441,9 @@ export function Multiplayer({
                           );
                         })}
                         {worlds.length > 0 && (
-                          <Text style={styles.note}>Both players can edit the world.</Text>
+                          <Text style={styles.note}>
+                            Up to {MAX_PLAYERS} players · Everyone can edit the world.
+                          </Text>
                         )}
                       </>
                     )}
@@ -431,7 +471,7 @@ const styles = StyleSheet.create({
   },
   entryText: { fontSize: 15, fontWeight: '800', color: '#fffce9' },
   link: { color: '#bef47b', fontWeight: '800', fontSize: 15 },
-  exit: { padding: 10 },
+  exit: { padding: 10, minHeight: 44, justifyContent: 'center' },
   shade: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#000a' },
   panel: {
     backgroundColor: '#0c2124',
@@ -449,6 +489,7 @@ const styles = StyleSheet.create({
     gap: 12,
     marginBottom: 10,
   },
+  confirmPanel: { maxWidth: 420 },
   confirmHeader: { paddingLeft: 44 },
   controls: { flexDirection: 'row', gap: 16 },
   segment: {

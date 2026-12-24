@@ -1,3 +1,7 @@
+import { maxSceneRatio } from './renderer/resolution.ts';
+import { previews } from './skinPreviews.ts';
+import { skinNames, skinId, MAX_PLAYERS } from './game/multiplayer.ts';
+import type { NameTag } from './scene.ts';
 import type { Match } from './Match.ts';
 import type { Packet } from './game/multiplayer.ts';
 import { useAnimalSounds } from './game/voices.ts';
@@ -13,9 +17,11 @@ import {
   Pressable as GesturePressable,
   type PressableProps,
 } from 'react-native-gesture-handler';
-import { scheduleOnRN } from 'react-native-worklets';
+import { createSynchronizable, scheduleOnRN } from 'react-native-worklets';
 import {
   Animated,
+  Modal,
+  ScrollView,
   Image,
   AppState,
   Platform,
@@ -121,14 +127,17 @@ function chooseBlock({ scene }: Stage<GameScene>, block: BlockId) {
   scene.game.selectBlock(block);
 }
 
-function networkUpdate({ scene }: Stage<GameScene>, packet: Packet | null) {
+function networkUpdate({ scene }: Stage<GameScene>, packet: Packet | string | null) {
   'worklet';
-  if (packet) scene.game.receive(packet);
+  if (packet) scene.game.receive(typeof packet === 'string' ? JSON.parse(packet) : packet);
   else scene.game.disconnect();
 }
 function readPlayerPose({ scene }: Stage<GameScene>) {
   'worklet';
-  return { pose: scene.game.snapshot(), animals: scene.game.animals.snapshot() };
+  return {
+    pose: scene.game.snapshot(),
+    animals: scene.game.role === 'guest' ? undefined : scene.game.animals.snapshot(),
+  };
 }
 
 function coordinateLabel(pose: PlayerPose) {
@@ -142,6 +151,108 @@ function coordinateLabel(pose: PlayerPose) {
   ].join(' ');
 }
 
+function PlayerNames({ match, ref }: { match: Match; ref: React.Ref<(tags: NameTag[]) => void> }) {
+  const [tags, setTags] = useState<NameTag[]>([]);
+  React.useImperativeHandle(ref, () => setTags, []);
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      {tags.map(({ id, x, y, showName }) => (
+        <View
+          key={id}
+          style={[
+            styles.tagAnchor,
+            { left: (x * 100 + '%') as `${number}%`, top: (y * 100 + '%') as `${number}%` },
+          ]}
+        >
+          {showName ? (
+            <Text numberOfLines={1} style={styles.tagText}>
+              {match.names[id]}
+            </Text>
+          ) : (
+            <View style={styles.playerMarker} />
+          )}
+        </View>
+      ))}
+    </View>
+  );
+}
+function PlayerCount({ match, onOpen }: { match: Match; onOpen: () => void }) {
+  const [open, setOpen] = useState(false);
+  const ids = React.useSyncExternalStore(match.observeCount, match.getPlayers);
+  const total = ids.length;
+  const close = () => setOpen(false);
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityHint="Show connected players"
+        onPress={() => {
+          onOpen();
+          setOpen(true);
+        }}
+        accessibilityLabel={total + ' connected ' + (total === 1 ? 'player' : 'players')}
+        style={[styles.hudControl, styles.playerCount]}
+      >
+        <View style={{ alignItems: 'center', gap: 2 }}>
+          <View style={{ width: 8, height: 8, backgroundColor: '#bef47b' }} />
+          <View style={{ width: 14, height: 6, backgroundColor: '#bef47b' }} />
+        </View>
+        <Text style={styles.countText}>{total}</Text>
+      </Pressable>
+      <Modal
+        transparent
+        visible={open}
+        animationType="fade"
+        supportedOrientations={['landscape']}
+        onRequestClose={close}
+      >
+        <SafeAreaView style={styles.rosterShade}>
+          <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={close} />
+          <View style={styles.rosterCard}>
+            <View style={styles.rosterHeader}>
+              <Text accessibilityRole="header" style={styles.rosterTitle}>
+                Players
+              </Text>
+              <Text style={styles.countText}>
+                {total} / {MAX_PLAYERS}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close players"
+                onPress={close}
+                style={styles.closePlayers}
+              >
+                <Text style={styles.rosterTitle}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView contentContainerStyle={{ gap: 6 }}>
+              {ids.map((id) => {
+                const skin = skinId(match.skins[id]);
+                return (
+                  <View key={id} style={styles.playerRow}>
+                    <Image
+                      accessible={false}
+                      source={previews[skin]}
+                      style={{ width: 30, height: 48 }}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.countText} numberOfLines={1} adjustsFontSizeToFit>
+                        {match.names[id] || 'Player ' + (id + 1)}
+                      </Text>
+                      <Text style={styles.skinName}>{skinNames[skin]}</Text>
+                    </View>
+                    {match.playerId === id && <Text style={styles.skinName}>You</Text>}
+                    {id === 0 && <Text style={styles.hostBadge}>HOST</Text>}
+                  </View>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </SafeAreaView>
+      </Modal>
+    </>
+  );
+}
 const Coordinates = React.memo(function Coordinates({
   initial,
   ref,
@@ -159,8 +270,8 @@ const Coordinates = React.memo(function Coordinates({
       accessibilityState={{ expanded }}
       onPress={() => setExpanded((value) => !value)}
       style={({ pressed }) => [
-        styles.coords,
-        !expanded && styles.coordsCollapsed,
+        styles.hudControl,
+        !expanded && styles.squareControl,
         pressed && styles.actionPressed,
       ]}
     >
@@ -253,6 +364,7 @@ export function GameScreen({
   const [gallery, setGallery] = useState(false);
   const [favorites, setFavorites] = useState<readonly BlockId[]>(world.favorites ?? HOTBAR_BLOCKS);
   const [selectedBlock, setSelectedBlock] = useState(world.selectedBlock);
+  const updateTags = React.useRef<((tags: NameTag[]) => void) | null>(null);
   const updateCoordinates = React.useRef<((label: string) => void) | null>(null);
   const lastAnimals = React.useRef(world.animals);
   const lastSaved = React.useRef<PlayerPose | undefined>(world.hasStarted ? world : undefined);
@@ -270,8 +382,22 @@ export function GameScreen({
   );
   const onAnimalSound = useAnimalSounds(paused || gallery);
   const [placeAction, setPlaceAction] = useState<'Place' | 'Open' | 'Close'>('Place');
+  // Only the UI thread writes these totals. The scene samples them once per frame.
+  const [cameraInput] = useState(() =>
+    Platform.OS === 'android'
+      ? {
+          x: createSynchronizable(0, { fixedType: true }),
+          y: createSynchronizable(0, { fixedType: true }),
+        }
+      : undefined,
+  );
   const sceneOptions: SceneOptions = {
+    cameraInput,
+    adaptiveResolution: Platform.OS === 'android',
+    onTags: (tags) => updateTags.current?.(tags),
     role: match?.role,
+    playerId: match?.playerId,
+    skins: match?.skins ?? [],
     onPacket: (packet) => match?.send(packet),
     onAnimalSound,
     worldId: world.id,
@@ -291,7 +417,7 @@ export function GameScreen({
   const { canvas, scene, error } = useScene(createSceneOnWorker, sceneOptions, {
     paused: !match && (paused || gallery),
     maxRate: maxRate60,
-    maxPixelRatio: 1.5,
+    maxPixelRatio: maxSceneRatio,
   });
   const send = scene?.send;
   useEffect(() => {
@@ -302,7 +428,8 @@ export function GameScreen({
     }
     let first = true;
     return match.listen((packet) => {
-      send(networkUpdate, packet);
+      // Avoid recursively copying every property of every animal across worklet runtimes.
+      send(networkUpdate, packet.animals?.length ? JSON.stringify(packet) : packet);
       // The first host pose is published after terrain generation.
       if (first && match.role === 'guest') setHostReady(true);
       first = false;
@@ -314,7 +441,10 @@ export function GameScreen({
     maxPointers: 2,
     onUpdate: (event) => {
       'worklet';
-      send?.(look, -event.changeX, -event.changeY);
+      if (cameraInput) {
+        cameraInput.x.setDirty(cameraInput.x.getDirty() - event.changeX);
+        cameraInput.y.setDirty(cameraInput.y.getDirty() - event.changeY);
+      } else send?.(look, -event.changeX, -event.changeY);
     },
   });
   const [thumb] = useState(() => new Animated.ValueXY());
@@ -421,7 +551,7 @@ export function GameScreen({
       )
         return;
       updateCoordinates.current?.(coordinateLabel(pose));
-      if (!guest) await savePlayerPose(world.id, pose, animals);
+      if (!guest && animals !== undefined) await savePlayerPose(world.id, pose, animals);
       lastAnimals.current = animals;
       lastSaved.current = pose;
       setSaveError('');
@@ -491,6 +621,7 @@ export function GameScreen({
           <Canvas {...canvas} style={styles.canvas} />
         </GestureDetector>
 
+        {match && <PlayerNames match={match} ref={updateTags} />}
         <View pointerEvents="none" style={styles.crosshair}>
           <View style={styles.crosshairHorizontal} />
           <View style={styles.crosshairVertical} />
@@ -501,17 +632,27 @@ export function GameScreen({
             <View style={styles.worldBadge}>
               <View style={styles.liveDot} />
               <Text numberOfLines={1} style={styles.worldTitle}>
-                {world.name}
+                {match ? match.names[match.playerId] : world.name}
               </Text>
               <Text style={styles.modeLabel}>
                 {match ? (guest ? 'GUEST' : 'HOST') : 'CREATIVE'}
               </Text>
             </View>
+            {match && (
+              <PlayerCount
+                match={match}
+                onOpen={() => {
+                  send?.(movement, 0, 0);
+                  send?.(flyVertical, 0);
+                  releaseActions();
+                }}
+              />
+            )}
             <Coordinates initial={world} ref={updateCoordinates} />
             <Pressable
               accessibilityRole="button"
               onPress={() => void pauseGame()}
-              style={styles.pauseButton}
+              style={[styles.hudControl, styles.squareControl]}
             >
               <Text style={styles.pauseText}>Ⅱ</Text>
             </Pressable>
@@ -755,6 +896,8 @@ const styles = StyleSheet.create({
   },
   topBar: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   worldBadge: {
+    marginRight: 'auto',
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -765,6 +908,32 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(229,235,224,0.42)',
   },
+  tagAnchor: {
+    position: 'absolute',
+    width: 160,
+    marginLeft: -80,
+    marginTop: -23,
+    alignItems: 'center',
+  },
+  playerMarker: {
+    width: 9,
+    height: 9,
+    marginTop: 9,
+    backgroundColor: '#c1f782',
+    borderColor: '#071b1d',
+    borderWidth: 2,
+    transform: [{ rotate: '45deg' }],
+  },
+  tagText: {
+    color: '#fffce9',
+    fontSize: 12,
+    fontWeight: '800',
+    backgroundColor: '#071b1de0',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+    overflow: 'hidden',
+  },
   liveDot: { width: 7, height: 7, backgroundColor: '#9bcf5b' },
   worldTitle: { color: '#f0f3e8', fontSize: 12, fontWeight: '800', maxWidth: 150 },
   modeLabel: {
@@ -774,17 +943,16 @@ const styles = StyleSheet.create({
     letterSpacing: 1.1,
     marginLeft: 5,
   },
-  coords: {
-    marginLeft: 'auto',
-    minHeight: 44,
+  hudControl: {
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 10,
-    backgroundColor: 'rgba(17,23,28,0.65)',
+    backgroundColor: 'rgba(17,23,28,0.74)',
     borderWidth: 1,
     borderColor: 'rgba(229,235,224,0.28)',
   },
-  coordsCollapsed: { width: 44 },
+  squareControl: { width: 44 },
   planetIcon: { width: 24, height: 24 },
   coordsText: {
     color: '#e3ead8',
@@ -793,15 +961,55 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
     fontVariant: ['tabular-nums'],
   },
-  pauseButton: {
-    height: 40,
-    width: 44,
+  rosterShade: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(17,23,28,0.78)',
-    borderWidth: 1,
-    borderColor: 'rgba(229,235,224,0.42)',
+    backgroundColor: '#000a',
   },
+  rosterCard: {
+    width: '86%',
+    maxWidth: 460,
+    maxHeight: '96%',
+    paddingHorizontal: 14,
+    paddingBottom: 12,
+    paddingTop: 4,
+    gap: 6,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#395254',
+    backgroundColor: '#0c2124',
+  },
+  rosterHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  rosterTitle: { fontSize: 23, fontWeight: '800', color: '#fffce9' },
+  closePlayers: {
+    width: 44,
+    height: 44,
+    marginLeft: 'auto',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  playerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    gap: 12,
+    backgroundColor: '#1b3438',
+    borderRadius: 10,
+  },
+  skinName: { fontSize: 13, color: '#b2cacc' },
+  hostBadge: {
+    fontWeight: '800',
+    fontSize: 11,
+    letterSpacing: 1,
+    color: '#bef47b',
+    backgroundColor: '#294b39',
+    padding: 6,
+    borderRadius: 6,
+  },
+  playerCount: { flexDirection: 'row', gap: 7 },
+  countText: { fontVariant: ['tabular-nums'], fontSize: 16, fontWeight: '800', color: '#fffce9' },
   pauseText: { color: '#f1f3ea', fontSize: 21, fontWeight: '800' },
   crosshair: {
     position: 'absolute',
