@@ -1,4 +1,13 @@
-import { doorBase, toggleDoor, models, fenceParts, walls } from '../domain/objects.ts';
+import type { Action, Packet, Role, Edit } from './multiplayer.ts';
+import {
+  doorAxis,
+  doorModel,
+  doorBase,
+  toggleDoor,
+  models,
+  fenceParts,
+  walls,
+} from '../domain/objects.ts';
 import { Animals, species, type Animal } from './animals.ts';
 import { mounts, torchParts } from '../domain/torches.ts';
 import {
@@ -45,19 +54,28 @@ export class GameSimulation {
   private verticalVelocity = 0;
   private flyVertical = 0;
   readonly animals: Animals;
+  other: PlayerPose | undefined;
+  private remote: GameSimulation | undefined;
+  private lastInput = 0;
+  private poseTimer = 0;
+  private actorTimer = 0;
+  private actionBudget = 4;
+  role: Role | undefined;
+  publish: (packet: Packet) => void = () => {};
   private attackTarget: Animal | undefined;
   private attackDelay = 0;
   private breakHeld = false;
   private breakTimer = 0;
   private dirtyChunks = new Set<string>();
-  private edits: { x: number; y: number; z: number; block: BlockId; previous: BlockId }[] = [];
+  private edits: (Edit & { previous: BlockId })[] = [];
 
   constructor(
     readonly world: VoxelWorld,
     initialPose?: PlayerPose,
     savedAnimals?: string,
+    private owner?: GameSimulation,
   ) {
-    this.animals = new Animals(world, savedAnimals);
+    this.animals = owner?.animals ?? new Animals(world, savedAnimals);
     let x: number;
     let y: number;
     let z: number;
@@ -79,6 +97,116 @@ export class GameSimulation {
       pitch: initialPose?.pitch ?? 0,
       selectedBlock: initialPose?.selectedBlock ?? Block.Grass,
     };
+  }
+
+  connect(role: Role, publish: (packet: Packet) => void) {
+    this.role = role;
+    this.publish = publish;
+    if (role === 'host')
+      this.animals.onRemoteSound = (...voice) => this.publish({ pose: this.snapshot(), voice });
+    if (role === 'guest') {
+      // Spawn alongside the host if there is headroom and a safe floor.
+      for (const [dx, dz] of [
+        [2, 0],
+        [-2, 0],
+        [0, 2],
+        [0, -2],
+        [1, 0],
+        [-1, 0],
+      ]) {
+        const x = this.pose.x + dx,
+          z = this.pose.z + dz,
+          y = this.pose.y;
+        if (
+          x < 0.35 ||
+          x > WORLD_SIZE - 0.35 ||
+          z < 0.35 ||
+          z > WORLD_SIZE - 0.35 ||
+          this.collides(x, y, z) ||
+          !this.collides(x, y - 0.08, z)
+        )
+          continue;
+        this.pose.x = x;
+        this.pose.z = z;
+        break;
+      }
+    }
+  }
+
+  disconnect() {
+    this.other = undefined;
+    this.remote = undefined;
+    this.role = undefined;
+    this.publish = () => {};
+  }
+
+  command(action: Action) {
+    if (this.role === 'guest') {
+      this.publish({ pose: this.snapshot(), action });
+      return;
+    }
+    switch (action) {
+      case 'startBreaking':
+        this.startBreaking();
+        break;
+      case 'stopBreaking':
+        this.stopBreaking();
+        break;
+      case 'startAttacking':
+        this.startAttacking();
+        break;
+      case 'stopAttacking':
+        this.stopAttacking();
+        break;
+      case 'door':
+        this.place(true);
+        break;
+      case 'place':
+        this.place();
+        break;
+    }
+  }
+
+  receive(packet: Packet) {
+    if (!this.role) return;
+    this.other = packet.pose;
+    if (this.role === 'guest') {
+      if (packet.voice) this.animals.onSound(...packet.voice);
+      if (packet.animals) this.animals.sync(packet.animals, this.pose);
+      for (const e of packet.edits ?? []) {
+        if (this.world.getBlock(e.x, e.y, e.z) !== e.block)
+          this.edit(e.x, e.y, e.z, e.block, e.byGuest === true);
+      }
+      return;
+    }
+    // The second controller shares the host's world, animal AI and edit journal.
+    const remote = (this.remote ??= new GameSimulation(this.world, packet.pose, undefined, this));
+    remote.pose = packet.pose;
+    remote.other = this.pose;
+    this.lastInput = 0;
+    if (!packet.action) return;
+    if (packet.action === 'stopBreaking' || packet.action === 'stopAttacking') {
+      remote.command(packet.action);
+    } else if (this.actionBudget >= 1) {
+      this.actionBudget--;
+      remote.command(packet.action);
+    }
+  }
+
+  private broadcast(dt: number, edits: Edit[]) {
+    this.poseTimer -= dt;
+    this.actorTimer -= dt;
+    if (this.poseTimer > 0 && !edits.length) return;
+    this.poseTimer = 0.08;
+    const packet: Packet = { pose: this.snapshot() };
+    if (this.role === 'host') {
+      if (edits.length) packet.edits = edits;
+      if (this.other && this.actorTimer <= 0) {
+        this.actorTimer = 0.18;
+        packet.animals = this.animals.nearby(this.other);
+      }
+    }
+    this.publish(packet);
   }
 
   setMovement(x: number, forward: number) {
@@ -112,8 +240,7 @@ export class GameSimulation {
     if (block !== undefined) this.pose.selectedBlock = block;
   }
 
-  private aim() {
-    const hit = this.raycast();
+  private aim(hit = this.raycast()) {
     const dir = this.direction();
     const origin = [this.pose.x, this.pose.y + 1.58, this.pose.z];
     const direction = [dir.x, dir.y, dir.z];
@@ -175,36 +302,67 @@ export class GameSimulation {
     this.attackTarget = undefined;
   }
 
-  place() {
+  placeAction(): 'Open' | 'Close' | 'Place' {
+    const hit = this.raycast();
+    if (!hit) return 'Place';
+    const id = this.world.getBlock(hit.x, hit.y, hit.z);
+    if (!isDoor(id) || this.aim(hit).animal) return 'Place';
+    return id >= Block.OpenDoor ? 'Close' : 'Open';
+  }
+
+  private toggleEntrance(hit: RayHit, support: BlockId) {
+    const base = doorBase(support);
+    const y = hit.y - (support === base ? 0 : 1);
+    const next = toggleDoor(base) as BlockId;
+    const [dx, dz] = doorAxis(base);
+    const leaves = [{ x: hit.x, z: hit.z }];
+    for (const sign of [-1, 1]) {
+      const x = hit.x + sign * dx,
+        z = hit.z + sign * dz;
+      const id = this.world.getBlock(x, y, z);
+      if (id === base || id === next) {
+        leaves.push({ x, z });
+        break;
+      }
+    }
+    // Validate both leaves before changing either half.
+    for (const { x, z } of leaves) {
+      const id = this.world.getBlock(x, y, z);
+      if ((id !== base && id !== next) || this.world.getBlock(x, y + 1, z) !== id + 2) return false;
+      if (
+        [this.pose, this.other].some(
+          (p) =>
+            p &&
+            p.y < y + 2 &&
+            p.y + PLAYER_HEIGHT > y &&
+            this.touchesPanel(next, x, y, z, p.x, p.z),
+        )
+      )
+        return false;
+      if (next < Block.OpenDoor && this.animals.occupied({ x: x + 0.5, y, z: z + 0.5 }))
+        return false;
+    }
+    for (const { x, z } of leaves) {
+      this.edit(x, y + 1, z, (next + 2) as BlockId);
+      this.edit(x, y, z, next);
+    }
+    return true;
+  }
+
+  place(expectDoor = false) {
     const { hit, animal } = this.aim();
     if (animal || !hit) return false;
     const support = this.world.getBlock(hit.x, hit.y, hit.z);
-    if (isDoor(support)) {
-      const base = doorBase(support);
-      const y = hit.y - (support === base ? 0 : 1);
-      const next = toggleDoor(base) as BlockId;
-      if (
-        this.world.getBlock(hit.x, y, hit.z) !== base ||
-        this.world.getBlock(hit.x, y + 1, hit.z) !== base + 2
-      )
-        return false;
-      if (
-        (this.pose.y < y + 2 &&
-          this.pose.y + PLAYER_HEIGHT > y &&
-          this.touchesPanel(next, hit.x, hit.z, this.pose.x, this.pose.z)) ||
-        this.animals.occupied({ x: hit.x + 0.5, y, z: hit.z + 0.5 })
-      )
-        return false;
-      this.edit(hit.x, y + 1, hit.z, (next + 2) as BlockId);
-      return this.edit(hit.x, y, hit.z, next);
-    }
-    if (isTorch(support) || ANIMALS.includes(support)) return false;
+    if (isDoor(support)) return this.toggleEntrance(hit, support);
+    if (expectDoor) return false;
+    if (support === Block.Campfire || isTorch(support) || ANIMALS.includes(support)) return false;
     if (isTorch(this.world.getBlock(hit.placeX, hit.placeY - 1, hit.placeZ))) return false;
     if (this.world.getBlock(hit.placeX, hit.placeY, hit.placeZ) !== Block.Air) return false;
     if (this.intersectsPlayer(hit.placeX, hit.placeY, hit.placeZ)) return false;
     if (this.animals.occupied({ x: hit.placeX + 0.5, y: hit.placeY, z: hit.placeZ + 0.5 }))
       return false;
     let block = this.pose.selectedBlock;
+    if (block === Block.Campfire && (hit.placeY !== hit.y + 1 || !isSolid(support))) return false;
     if (ANIMALS.includes(block)) {
       if (!isSolid(this.world.getBlock(hit.placeX, hit.placeY - 1, hit.placeZ))) return false;
       const kind = (Object.keys(species) as (keyof typeof species)[]).find(
@@ -286,7 +444,25 @@ export class GameSimulation {
       this.moveVertical(this.verticalVelocity * dt);
     }
 
-    this.animals.tick(dt, this.pose);
+    if (this.role !== 'guest') this.animals.tick(dt, this.pose, this.other);
+    if (this.remote) {
+      this.actionBudget = Math.min(4, this.actionBudget + dt * 12);
+      this.lastInput += dt;
+      if (this.lastInput > 0.75) {
+        this.remote.stopBreaking();
+        this.remote.stopAttacking();
+      }
+      this.remote.tickActions(dt);
+    }
+    this.tickActions(dt);
+    const changes = { chunks: [...this.dirtyChunks], edits: this.edits };
+    this.dirtyChunks.clear();
+    if (this.edits.length) this.edits = [];
+    if (this.role) this.broadcast(dt, changes.edits);
+    return changes;
+  }
+
+  private tickActions(dt: number) {
     this.attackDelay = Math.max(0, this.attackDelay - dt);
     if (this.attackTarget && this.attackDelay <= 0) {
       if (this.attackTarget.hp > 0 && this.aim().animal === this.attackTarget)
@@ -299,11 +475,6 @@ export class GameSimulation {
         this.useBreak();
       }
     }
-
-    const changes = { chunks: [...this.dirtyChunks], edits: this.edits };
-    this.dirtyChunks.clear();
-    if (this.edits.length) this.edits = [];
-    return changes;
   }
 
   direction() {
@@ -362,8 +533,11 @@ export class GameSimulation {
     return false;
   }
 
-  private touchesPanel(block: BlockId, bx: number, bz: number, x: number, z: number) {
-    return models[block].some(
+  private touchesPanel(block: BlockId, bx: number, by: number, bz: number, x: number, z: number) {
+    const parts = isDoor(block)
+      ? doorModel(block, (dx, dz) => this.world.getBlock(bx + dx, by, bz + dz))
+      : models[block];
+    return parts.some(
       ([x0, , z0, x1, , z1]) =>
         x + HALF_WIDTH > bx + x0 / 16 &&
         x - HALF_WIDTH < bx + x1 / 16 &&
@@ -377,7 +551,7 @@ export class GameSimulation {
       for (let bz = Math.floor(z - HALF_WIDTH); bz <= Math.floor(z + HALF_WIDTH); bz++) {
         const block = this.world.getBlock(bx, layer, bz);
         if (isDoor(block) || block === Block.Window || block === Block.WindowX) {
-          if (this.touchesPanel(block, bx, bz, x, z)) return true;
+          if (this.touchesPanel(block, bx, layer, bz, x, z)) return true;
         } else if (isSolid(block)) return true;
       }
     }
@@ -443,7 +617,9 @@ export class GameSimulation {
       const parts =
         block === Block.Fence
           ? fenceParts((dx, dz) => this.world.getBlock(x + dx, y, z + dz))
-          : (models[block] ?? torchParts[block]);
+          : isDoor(block)
+            ? doorModel(block, (dx, dz) => this.world.getBlock(x + dx, y, z + dz))
+            : (models[block] ?? torchParts[block]);
       if (parts) {
         const dx = (originX + direction.x * t - x) * 16;
         const dy = (originY + direction.y * t - y) * 16;
@@ -475,45 +651,52 @@ export class GameSimulation {
   }
 
   private intersectsPlayer(x: number, y: number, z: number) {
-    return (
-      Math.abs(x + 0.5 - this.pose.x) < 0.8 &&
-      Math.abs(z + 0.5 - this.pose.z) < 0.8 &&
-      y + 1 > this.pose.y + EPSILON &&
-      y < this.pose.y + PLAYER_HEIGHT - EPSILON
+    return [this.pose, this.other].some(
+      (p) =>
+        p &&
+        Math.abs(x + 0.5 - p.x) < 0.8 &&
+        Math.abs(z + 0.5 - p.z) < 0.8 &&
+        y + 1 > p.y + EPSILON &&
+        y < p.y + PLAYER_HEIGHT - EPSILON,
     );
   }
 
-  private edit(x: number, y: number, z: number, block: BlockId) {
+  private edit(x: number, y: number, z: number, block: BlockId, byGuest = false): boolean {
+    if (this.owner) return this.owner.edit(x, y, z, block, true);
     const previous = this.world.getBlock(x, y, z);
     if (!this.world.setBlock(x, y, z, block)) return false;
     const chunkX = Math.floor(x / CHUNK_SIZE);
     const chunkZ = Math.floor(z / CHUNK_SIZE);
     this.dirtyChunks.add(`${chunkX},${chunkZ}`);
-    this.edits.push({ x, y, z, block, previous });
+    this.edits.push({ x, y, z, block, previous, byGuest });
+    // The host already included dependent blocks in this batch.
+    if (this.role === 'guest') return true;
     if (block === Block.Air && isDoor(previous)) {
       const base = doorBase(previous);
       const otherY = y + (previous === base ? 1 : -1);
       if (this.world.getBlock(x, otherY, z) === (previous === base ? base + 2 : base))
-        this.edit(x, otherY, z, Block.Air);
+        this.edit(x, otherY, z, Block.Air, byGuest);
     }
     if (block === Block.Air && isSolid(previous)) {
       const above = this.world.getBlock(x, y + 1, z);
       if (
+        above === Block.Campfire ||
         above === Block.Door ||
         above === Block.DoorX ||
         above === Block.OpenDoor ||
         above === Block.OpenDoorX
       )
-        this.edit(x, y + 1, z, Block.Air);
+        this.edit(x, y + 1, z, Block.Air, byGuest);
       walls.forEach(([dx, dz], i) => {
         if (this.world.getBlock(x - dx, y, z - dz) === Block.Ladder + i)
-          this.edit(x - dx, y, z - dz, Block.Air);
+          this.edit(x - dx, y, z - dz, Block.Air, byGuest);
       });
       for (const mount of mounts) {
         const tx = x + mount.x,
           ty = y + mount.y,
           tz = z + mount.z;
-        if (this.world.getBlock(tx, ty, tz) === mount.block) this.edit(tx, ty, tz, Block.Air);
+        if (this.world.getBlock(tx, ty, tz) === mount.block)
+          this.edit(tx, ty, tz, Block.Air, byGuest);
       }
     }
     return true;

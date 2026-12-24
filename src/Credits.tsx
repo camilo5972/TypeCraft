@@ -9,6 +9,26 @@ const credits: { title: string; description: string; links?: [string, string][] 
     links: [['GitHub · @camilo5972', 'https://github.com/camilo5972']],
   },
   {
+    title: 'Peer-to-peer multiplayer',
+    description:
+      'Holepunch’s Bare runtime runs the networking code through React Native Bare Kit and Expo Bare Kit. HyperDHT helps players connect online. Wi-Fi only uses bare-net and Hyperswarm Secret Stream. Gameplay travels directly between the two devices.',
+    links: [
+      ['Holepunch', 'https://github.com/holepunchto'],
+      ['React Native Bare Kit', 'https://github.com/holepunchto/react-native-bare-kit'],
+      ['HyperDHT', 'https://github.com/holepunchto/hyperdht'],
+      ['Hyperswarm Secret Stream', 'https://github.com/holepunchto/hyperswarm-secret-stream'],
+    ],
+  },
+  {
+    title: 'Game invites',
+    description:
+      'Expo Crypto generates private invite data. toqr and fast-png create QR images on the device. Expo Camera scans them, and React Native Linking opens TypeCraft invite links.',
+    links: [
+      ['toqr', 'https://www.npmjs.com/package/toqr'],
+      ['fast-png', 'https://www.npmjs.com/package/fast-png'],
+    ],
+  },
+  {
     title: 'Sound effects',
     description:
       'Sheep calls and alerts use SHEEP by Stu9. Pig grunts, chicken calls, footsteps and feeding sounds were synthesized for TypeCraft.',
@@ -20,7 +40,7 @@ const credits: { title: string; description: string; links?: [string, string][] 
   {
     title: 'Art & assets',
     description:
-      'TypeCraft voxel models, procedural textures and pixel art previews. Space Grotesk by Florian Karsten, SIL Open Font License 1.1.',
+      'TypeCraft landscape artwork, app icon, voxel models, procedural textures and pixel art previews. Space Grotesk by Florian Karsten, SIL Open Font License 1.1.',
     links: [['Space Grotesk · Google Fonts', 'https://fonts.google.com/specimen/Space+Grotesk']],
   },
   {
@@ -31,20 +51,16 @@ const credits: { title: string; description: string; links?: [string, string][] 
   {
     title: 'Technology',
     description:
-      'React Native · Expo · TypeGPU Kit · WebGPU · React Native Worklets · Gesture Handler · TanStack DB · OP-SQLite',
+      'React Native · Expo · TypeScript · TypeGPU · TypeGPU Kit · react-native-webgpu · React Native Worklets · Gesture Handler · Expo Audio · Expo Haptics · TanStack DB · OP-SQLite',
   },
 ];
 
-export function Credits({ left, top }: { left: number; top: number }) {
+export function Credits() {
   const [visible, setVisible] = useState(false);
   return (
     <>
-      <Pressable
-        accessibilityRole="button"
-        style={[styles.trigger, { left, top }]}
-        onPress={() => setVisible(true)}
-      >
-        <Text style={styles.button}>Credits</Text>
+      <Pressable accessibilityRole="button" style={styles.trigger} onPress={() => setVisible(true)}>
+        <Text style={[styles.button, { color: '#fffce9' }]}>Credits</Text>
       </Pressable>
       <Modal
         visible={visible}
@@ -95,10 +111,7 @@ export function Credits({ left, top }: { left: number; top: number }) {
 
 const styles = StyleSheet.create({
   trigger: {
-    position: 'absolute',
-    borderRadius: 10,
-    backgroundColor: '#10191ee6',
-    paddingHorizontal: 15,
+    alignItems: 'center',
     minHeight: 44,
     justifyContent: 'center',
   },

@@ -1,3 +1,4 @@
+import { Multiplayer, type MultiplayerProps } from './Multiplayer.tsx';
 import { Credits } from './Credits.tsx';
 import * as SplashScreen from 'expo-splash-screen';
 import React, { useEffect, useState } from 'react';
@@ -32,19 +33,7 @@ import {
 
 import type { WorldBase } from './domain/terrain.ts';
 
-const templates = {
-  hills: {
-    name: 'Green Hills',
-    detail: 'Rolling hills and trees',
-    icon: require('../assets/blocks/1.png'),
-  },
-  dungeons: {
-    name: 'Dungeons',
-    detail: 'Lakes, lava and ruins',
-    icon: require('../assets/blocks/3.png'),
-  },
-} as const;
-
+import { templates } from './worldTemplates.ts';
 function makeSeed() {
   return Math.floor(Math.random() * 0x7fffffff);
 }
@@ -62,7 +51,13 @@ function revealLibrary() {
 // Keep the library accessible if a startup resource stalls.
 const launchFallback = setTimeout(revealLibrary, 6000);
 
-export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void }) {
+export function WorldsScreen({
+  onOpen,
+  onPlay,
+  onDisconnect,
+  incoming,
+  consumeInvite,
+}: MultiplayerProps & { onOpen: (world: WorldRecord) => void }) {
   const [worlds, setWorlds] = useState<WorldRecord[]>([]);
   const [base, setBase] = useState<WorldBase>('hills');
   const [name, setName] = useState('');
@@ -115,7 +110,7 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
   function confirmDelete(world: WorldRecord) {
     Alert.alert(
       'Delete World',
-      `“${world.name}” and its saved builds will be deleted. This action cannot be undone.`,
+      `“${world.name}” and its saved builds will be deleted. This action cannot be undone.\n\nSeed ${world.seed}`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -165,164 +160,173 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
   const full = worlds.length >= MAX_WORLDS;
   const empty = !loading && worlds.length === 0;
 
+  const dense = compact || worlds.length > 2;
+  const coverPadding = Math.max(insets.left + 8, compact ? 14 : 32);
+  const coverWidth = Math.max(Math.round(width * 0.32), 2 * coverPadding + 128);
+  function deleteButton(world: WorldRecord) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={'Delete world ' + world.name}
+        accessibilityHint="Opens a confirmation dialog"
+        onPress={() => confirmDelete(world)}
+        style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]}
+      >
+        <View pointerEvents="none" style={styles.bin}>
+          <View style={styles.binHandle} />
+          <View style={styles.binLid} />
+          <View style={styles.binBody}>
+            <View style={styles.binSlot} />
+            <View style={styles.binSlot} />
+          </View>
+        </View>
+      </Pressable>
+    );
+  }
+  function play(world: WorldRecord, featured = false) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={(world.hasStarted ? 'Continue in ' : 'Play in ') + world.name}
+        onPress={() => void handleOpen(world)}
+        style={({ pressed }) => [
+          styles.button,
+          featured ? [styles.primary, styles.continue] : styles.play,
+          pressed && styles.pressed,
+        ]}
+      >
+        <View style={[styles.triangle, featured && styles.darkTriangle]} />
+        {featured && (
+          <Text style={[heading, styles.label, styles.dark]}>
+            {world.hasStarted ? 'Continue' : 'Play'}
+          </Text>
+        )}
+      </Pressable>
+    );
+  }
   return (
     <View style={styles.page}>
-      <View
-        style={[
-          styles.art,
-          {
-            width: Math.round(width * (compact ? 0.37 : 0.43)),
-          },
-        ]}
-        accessible={false}
-      >
+      <View style={[styles.art, { width: coverWidth }]}>
         <Image
           source={require('../assets/valley.png')}
-          style={[
-            StyleSheet.absoluteFill,
-            {
-              width: '100%',
-              height: '100%',
-              borderTopRightRadius: 12,
-              borderBottomRightRadius: 12,
-            },
-          ]}
+          style={styles.coverImage}
           resizeMode="cover"
           fadeDuration={0}
           accessible={false}
           onLoadEnd={() => setArtReady(true)}
         />
-        <Credits left={insets.left + 16} top={insets.top + 12} />
-        <Text
-          adjustsFontSizeToFit
-          numberOfLines={1}
+        <View
           style={[
-            heading,
-            styles.brand,
-            { marginLeft: insets.left + 16, marginBottom: insets.bottom + 18 },
+            styles.coverControls,
+            {
+              paddingHorizontal: coverPadding,
+              paddingTop: Math.max(insets.top + 4, compact ? 14 : 26),
+              paddingBottom: Math.max(insets.bottom, compact ? 10 : 24),
+            },
           ]}
         >
-          TypeCraft
-        </Text>
+          <Text style={[heading, styles.brand]} numberOfLines={1} adjustsFontSizeToFit>
+            TypeCraft
+          </Text>
+          <View style={{ flex: 1 }} />
+          <Multiplayer
+            worlds={worlds}
+            incoming={incoming}
+            consumeInvite={consumeInvite}
+            onPlay={onPlay}
+            onDisconnect={onDisconnect}
+          />
+          <Credits />
+        </View>
       </View>
       <View
         style={[
           styles.panel,
           {
-            paddingRight: insets.right + (compact ? 12 : 24),
-            paddingLeft: compact ? 14 : 24,
-            paddingTop: insets.top + (compact ? 12 : 24),
-            paddingBottom: insets.bottom + 12,
+            paddingLeft: compact ? 12 : 26,
+            paddingRight: Math.max(insets.right + 8, compact ? 14 : 38),
+            paddingTop: Math.max(insets.top + 4, dense ? 12 : 32),
+            paddingBottom: Math.max(insets.bottom, 12),
+            gap: dense ? 10 : 20,
           },
         ]}
       >
         <View style={styles.header}>
-          <Text accessibilityRole="header" style={[heading, styles.title]}>
+          <Text
+            accessibilityRole="header"
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            style={[heading, styles.title]}
+          >
             Your Worlds
           </Text>
           {!loading && (
-            <View
-              style={styles.capacity}
-              accessible
-              accessibilityLabel={worlds.length + ' of ' + MAX_WORLDS + ' worlds'}
-            >
-              <Text style={styles.counter}>
-                {worlds.length} / {MAX_WORLDS}
-              </Text>
-              <View style={styles.meter}>
-                {Array.from({ length: MAX_WORLDS }, (_, i) => (
-                  <View key={i} style={[styles.tick, i < worlds.length && styles.used]} />
-                ))}
-              </View>
-            </View>
+            <Text style={styles.counter}>
+              {worlds.length} / {MAX_WORLDS} saved
+            </Text>
           )}
         </View>
-        {error && !composerVisible ? <Text style={styles.error}>{error}</Text> : null}
+        {!!error && !composerVisible && <Text style={styles.error}>{error}</Text>}
         {loading ? (
           <ActivityIndicator style={styles.center} color="#bded78" />
-        ) : empty ? (
-          <View style={styles.center}>
-            {!compact && <Image source={templates.hills.icon} style={styles.icon} />}
-            <Text style={[heading, styles.name]}>Your adventure starts here</Text>
-            <Text style={styles.meta}>Build at your own pace in Creative Mode.</Text>
-          </View>
         ) : (
-          <ScrollView style={styles.list} contentContainerStyle={styles.rows}>
-            {worlds.map((world, i) => (
-              <View key={world.id} style={[styles.card, compact && { padding: 8, gap: 6 }]}>
-                <View style={styles.row}>
-                  <Image style={styles.icon} source={templates[world.base ?? 'hills'].icon} />
+          <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ gap: dense ? 6 : 10 }}>
+            {empty && (
+              <View style={styles.center}>
+                <Text style={[heading, styles.name]}>Your adventure starts here</Text>
+                <Text style={styles.meta}>Build at your own pace in Creative Mode.</Text>
+              </View>
+            )}
+            {worlds.map((world, index) => {
+              const featured = index === 0;
+              const template = templates[world.base ?? 'hills'];
+              return (
+                <View
+                  style={[styles.card, featured && styles.featured, dense && styles.denseCard]}
+                  key={world.id}
+                >
+                  <Image style={[styles.icon, dense && styles.smallIcon]} source={template.icon} />
                   <View style={styles.details}>
-                    <Text numberOfLines={1} style={[heading, styles.name]}>
+                    {featured && (
+                      <Text style={styles.badge}>
+                        {world.hasStarted ? 'LAST PLAYED' : 'NEW WORLD'}
+                      </Text>
+                    )}
+                    <Text numberOfLines={1} style={[heading, styles.worldName]}>
                       {world.name}
                     </Text>
-                    <Text style={styles.meta}>
-                      {templates[world.base ?? 'hills'].name} · 256 × 256
-                    </Text>
-                    <Text selectable style={styles.seed}>
-                      Seed {world.seed}
-                    </Text>
+                    <Text style={styles.meta}>{template.name} · 256 × 256</Text>
                   </View>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={'Options for ' + world.name}
-                    onPress={() =>
-                      Alert.alert(world.name, 'Seed ' + world.seed, [
-                        { text: 'Cancel', style: 'cancel' },
-                        {
-                          text: 'Delete World',
-                          style: 'destructive',
-                          onPress: () => confirmDelete(world),
-                        },
-                      ])
-                    }
-                    style={({ pressed }) => [styles.more, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.dots}>•••</Text>
-                  </Pressable>
+                  {play(world, featured)}
+                  {deleteButton(world)}
                 </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={(world.hasStarted ? 'Continue in ' : 'Play in ') + world.name}
-                  onPress={() => void handleOpen(world)}
-                  style={({ pressed }) => [
-                    styles.button,
-                    i === 0 && styles.primary,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <View style={[styles.triangle, i === 0 && styles.darkTriangle]} />
-                  <Text style={[heading, styles.label, i === 0 && styles.dark]}>
-                    {world.hasStarted ? 'Continue' : 'Play'}
-                  </Text>
-                </Pressable>
-              </View>
-            ))}
+              );
+            })}
+            {full ? (
+              <Text style={styles.meta}>All slots are full. Delete a world to create another.</Text>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setError('');
+                  setBase('hills');
+                  setComposerVisible(true);
+                }}
+                style={({ pressed }) => [
+                  styles.button,
+                  !dense && { marginTop: 8 },
+                  empty && styles.primary,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[heading, styles.label, empty && styles.dark]}>
+                  ＋ {empty ? 'Create My First World' : 'Create World'}
+                </Text>
+              </Pressable>
+            )}
+            {!full && <Text style={styles.meta}>Saved locally · Play offline</Text>}
           </ScrollView>
         )}
-        {!loading &&
-          (full ? (
-            <Text style={styles.meta}>To create another world, delete one using •••.</Text>
-          ) : (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                setError('');
-                setBase('hills');
-                setComposerVisible(true);
-              }}
-              style={({ pressed }) => [
-                styles.button,
-                empty && styles.primary,
-                pressed && styles.pressed,
-              ]}
-            >
-              <Text style={[heading, styles.label, empty && styles.dark]}>
-                ＋ {empty ? 'Create My First World' : 'Create World'}
-              </Text>
-            </Pressable>
-          ))}
-        {!compact && <Text style={styles.footer}>Saved locally · Play offline</Text>}
       </View>
       <Modal
         visible={composerVisible}
@@ -447,45 +451,81 @@ export function WorldsScreen({ onOpen }: { onOpen: (world: WorldRecord) => void 
 const styles = StyleSheet.create({
   display: { fontFamily: 'SpaceGrotesk_700Bold' },
   fallback: { fontWeight: '700' },
-  page: { flex: 1, flexDirection: 'row', backgroundColor: '#10191e' },
-  art: { alignSelf: 'stretch', justifyContent: 'flex-end' },
+  page: { flex: 1, flexDirection: 'row', backgroundColor: '#0c1c1e' },
+  art: { overflow: 'hidden', backgroundColor: '#051719' },
+  coverImage: {
+    width: '100%',
+    height: '100%',
+    borderTopRightRadius: 12,
+    borderBottomRightRadius: 12,
+  },
+  coverControls: {
+    gap: 8,
+    ...StyleSheet.absoluteFill,
+    backgroundImage:
+      'linear-gradient(180deg, rgba(2,18,24,0.68) 0%, rgba(2,18,24,0) 30%, rgba(2,18,24,0) 44%, rgba(3,22,26,0.85) 78%, rgba(3,22,26,1) 100%)',
+  },
   brand: {
-    marginRight: 12,
-    fontSize: 36,
-    letterSpacing: -1.5,
-    color: '#fffce8',
-    textShadowColor: '#06151a',
-    textShadowRadius: 8,
+    textAlign: 'center',
+    fontSize: 24,
+    letterSpacing: -1,
+    color: '#fffce9',
+    textShadowColor: '#001',
     textShadowOffset: { width: 0, height: 2 },
+    textShadowRadius: 6,
   },
-  panel: { flex: 1, gap: 10 },
+  badge: { color: '#bff683', fontSize: 10, fontWeight: '800', letterSpacing: 1.3 },
+  continue: {
+    minWidth: 110,
+    paddingHorizontal: 8,
+    borderBottomWidth: 3,
+    borderBottomColor: '#91cb5b',
+  },
+  panel: { flex: 1 },
+  title: { flex: 1, color: '#fffce9', fontSize: 26, letterSpacing: -0.8 },
+  featured: { backgroundColor: '#203831', borderColor: '#547950' },
+  denseCard: { paddingVertical: 4, paddingLeft: 8, paddingRight: 4, gap: 6 },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
-  title: { color: '#fafaf1', fontSize: 27, letterSpacing: -1 },
-  capacity: { gap: 5, alignItems: 'flex-end' },
-  counter: { fontWeight: '600', fontSize: 13, color: '#d3dfda', fontVariant: ['tabular-nums'] },
-  meter: { flexDirection: 'row', gap: 3 },
-  tick: { width: 10, height: 4, borderRadius: 1, backgroundColor: '#415057' },
-  used: { backgroundColor: '#c1f478' },
-  list: { flex: 1 },
-  rows: { gap: 12, paddingBottom: 6 },
+  counter: { fontSize: 15, color: '#fffce9' },
   card: {
-    padding: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 12,
-    backgroundColor: '#1e2c31',
-    borderRadius: 16,
-    borderColor: '#34464b',
+    paddingLeft: 14,
+    paddingRight: 8,
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: '#192e31',
     borderWidth: 1,
+    borderColor: '#2c4346',
   },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  icon: { width: 50, height: 50 },
+  play: { width: 44 },
+  worldName: { fontSize: 17, color: '#fffce9' },
+  row: { flexDirection: 'row', alignItems: 'center' },
+  icon: { width: 44, height: 44 },
+  smallIcon: { width: 36, height: 36 },
   details: { flex: 1, gap: 2 },
   name: { fontSize: 19, letterSpacing: -0.5, color: '#fffef4' },
   meta: { fontSize: 13, color: '#c1d1d0', lineHeight: 18 },
-  seed: { fontSize: 12, color: '#a6bcbd', fontVariant: ['tabular-nums'] },
-  more: { height: 44, width: 44, alignItems: 'center', justifyContent: 'center' },
-  dots: { color: '#cbdad7', fontSize: 15, letterSpacing: 1 },
+  deleteButton: { height: 44, width: 44, alignItems: 'center', justifyContent: 'center' },
+  bin: { alignItems: 'center' },
+  binHandle: { width: 8, height: 3, borderWidth: 2, borderBottomWidth: 0, borderColor: '#ffb2a5' },
+  binLid: { width: 20, height: 2, backgroundColor: '#ffb2a5' },
+  binBody: {
+    width: 16,
+    height: 14,
+    marginTop: 1,
+    borderWidth: 2,
+    borderTopWidth: 0,
+    borderColor: '#ffb2a5',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  binSlot: { width: 2, height: 8, backgroundColor: '#ffb2a5' },
   button: {
-    minHeight: 46,
+    minHeight: 44,
     paddingVertical: 8,
     flexDirection: 'row',
     gap: 9,
@@ -508,7 +548,6 @@ const styles = StyleSheet.create({
   },
   darkTriangle: { borderLeftColor: '#152513' },
   pressed: { opacity: 0.68 },
-  footer: { textAlign: 'center', fontSize: 12, color: '#a1b5b7' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6 },
   overlay: { flex: 1, backgroundColor: '#030a10bb' },
   dialogArea: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 6 },

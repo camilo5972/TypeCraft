@@ -1,3 +1,5 @@
+import type { Match } from './Match.ts';
+import type { Packet } from './game/multiplayer.ts';
 import { useAnimalSounds } from './game/voices.ts';
 import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useState } from 'react';
@@ -16,13 +18,14 @@ import {
   Animated,
   Image,
   AppState,
+  Platform,
   Pressable,
   StatusBar,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   BLOCK_NAMES,
   type BlockId,
@@ -90,27 +93,27 @@ function flyVertical({ scene }: Stage<GameScene>, direction: number) {
 
 function beginAttacking({ scene }: Stage<GameScene>) {
   'worklet';
-  scene.game.startAttacking();
+  scene.game.command('startAttacking');
 }
 
 function endAttacking({ scene }: Stage<GameScene>) {
   'worklet';
-  scene.game.stopAttacking();
+  scene.game.command('stopAttacking');
 }
 
 function beginBreaking({ scene }: Stage<GameScene>) {
   'worklet';
-  scene.game.startBreaking();
+  scene.game.command('startBreaking');
 }
 
 function endBreaking({ scene }: Stage<GameScene>) {
   'worklet';
-  scene.game.stopBreaking();
+  scene.game.command('stopBreaking');
 }
 
-function placeBlock({ scene }: Stage<GameScene>) {
+function placeBlock({ scene }: Stage<GameScene>, expectDoor: boolean) {
   'worklet';
-  scene.game.place();
+  scene.game.command(expectDoor ? 'door' : 'place');
 }
 
 function chooseBlock({ scene }: Stage<GameScene>, block: BlockId) {
@@ -118,6 +121,11 @@ function chooseBlock({ scene }: Stage<GameScene>, block: BlockId) {
   scene.game.selectBlock(block);
 }
 
+function networkUpdate({ scene }: Stage<GameScene>, packet: Packet | null) {
+  'worklet';
+  if (packet) scene.game.receive(packet);
+  else scene.game.disconnect();
+}
 function readPlayerPose({ scene }: Stage<GameScene>) {
   'worklet';
   return { pose: scene.game.snapshot(), animals: scene.game.animals.snapshot() };
@@ -142,11 +150,26 @@ const Coordinates = React.memo(function Coordinates({
   ref: React.Ref<(label: string) => void>;
 }) {
   const [label, setLabel] = useState(() => coordinateLabel(initial));
+  const [expanded, setExpanded] = useState(false);
   React.useImperativeHandle(ref, () => setLabel, []);
   return (
-    <View style={styles.coords}>
-      <Text style={styles.coordsText}>{label}</Text>
-    </View>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={expanded ? `Hide coordinates. ${label}` : 'Show coordinates'}
+      accessibilityState={{ expanded }}
+      onPress={() => setExpanded((value) => !value)}
+      style={({ pressed }) => [
+        styles.coords,
+        !expanded && styles.coordsCollapsed,
+        pressed && styles.actionPressed,
+      ]}
+    >
+      {expanded ? (
+        <Text style={styles.coordsText}>{label}</Text>
+      ) : (
+        <Image source={require('../assets/planet.png')} style={styles.planetIcon} />
+      )}
+    </Pressable>
   );
 });
 
@@ -210,13 +233,21 @@ function LoadingCabin() {
 export function GameScreen({
   world,
   chunks,
+  match,
   onBack,
 }: {
+  match: Match | undefined;
   world: WorldRecord;
   chunks: readonly PersistedChunkEdits[];
   onBack: () => void;
 }) {
-  const [ready, setReady] = useState(false);
+  const guest = match?.role === 'guest';
+  const { right: rightInset } = useSafeAreaInsets();
+  // Keep Android's navigation inset intact and reclaim part of the wider iOS landscape inset.
+  const actionEdgeOffset = Platform.OS === 'ios' ? Math.min(22, Math.max(2, rightInset - 32)) : 2;
+  const [terrainReady, setReady] = useState(false);
+  const [hostReady, setHostReady] = useState(false);
+  const ready = terrainReady && (!guest || hostReady);
   const [paused, setPaused] = useState(false);
   const [flying, setFlying] = useState(false);
   const [gallery, setGallery] = useState(false);
@@ -228,16 +259,20 @@ export function GameScreen({
   const [saveError, setSaveError] = useState('');
   const onChunkEdits = useCallback(
     (snapshot: ChunkEditSnapshot) => {
+      if (guest) return;
       void saveChunkEdits(world.id, snapshot.chunkX, snapshot.chunkZ, snapshot.edits).catch(
         (cause: unknown) => {
           setSaveError(cause instanceof Error ? cause.message : 'Could not save the world.');
         },
       );
     },
-    [world.id],
+    [world.id, guest],
   );
   const onAnimalSound = useAnimalSounds(paused || gallery);
+  const [placeAction, setPlaceAction] = useState<'Place' | 'Open' | 'Close'>('Place');
   const sceneOptions: SceneOptions = {
+    role: match?.role,
+    onPacket: (packet) => match?.send(packet),
     onAnimalSound,
     worldId: world.id,
     seed: world.seed,
@@ -248,16 +283,31 @@ export function GameScreen({
     player: world,
     animals: world.animals,
     onTerrainReady: () => setReady(true),
+    onPlaceAction: (action) => setPlaceAction(action),
     onBlockBroken: () => impact(Haptics.ImpactFeedbackStyle.Light),
     onLavaPulse: () => impact(Haptics.ImpactFeedbackStyle.Medium),
     onChunkEdits,
   };
   const { canvas, scene, error } = useScene(createSceneOnWorker, sceneOptions, {
-    paused: paused || gallery,
+    paused: !match && (paused || gallery),
     maxRate: maxRate60,
     maxPixelRatio: 1.5,
   });
   const send = scene?.send;
+  useEffect(() => {
+    if (!send) return;
+    if (!match) {
+      send(networkUpdate, null);
+      return;
+    }
+    let first = true;
+    return match.listen((packet) => {
+      send(networkUpdate, packet);
+      // The first host pose is published after terrain generation.
+      if (first && match.role === 'guest') setHostReady(true);
+      first = false;
+    });
+  }, [send, match]);
 
   const lookGesture = usePanGesture({
     minDistance: 1,
@@ -306,7 +356,7 @@ export function GameScreen({
     simultaneousWith: [moveGesture, lookGesture],
     onBegin: () => {
       'worklet';
-      send?.(placeBlock);
+      send?.(placeBlock, placeAction !== 'Place');
     },
   });
 
@@ -371,14 +421,14 @@ export function GameScreen({
       )
         return;
       updateCoordinates.current?.(coordinateLabel(pose));
-      await savePlayerPose(world.id, pose, animals);
+      if (!guest) await savePlayerPose(world.id, pose, animals);
       lastAnimals.current = animals;
       lastSaved.current = pose;
       setSaveError('');
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : 'Could not save your position.');
     }
-  }, [scene, world.id]);
+  }, [scene, world.id, guest]);
 
   useEffect(() => {
     if (!scene) return;
@@ -402,6 +452,7 @@ export function GameScreen({
     releaseActions();
     await persistPlayer();
     send?.(movement, 0, 0);
+    send?.(flyVertical, 0);
     setPaused(true);
   }
 
@@ -427,7 +478,8 @@ export function GameScreen({
     if (existing >= 0) next[existing] = next[slot];
     next[slot] = block;
     setFavorites(next);
-    void saveFavorites(world.id, next).catch(() => setSaveError('Could not save favorites.'));
+    if (!guest)
+      void saveFavorites(world.id, next).catch(() => setSaveError('Could not save favorites.'));
     equipResource(block);
   }
 
@@ -451,7 +503,9 @@ export function GameScreen({
               <Text numberOfLines={1} style={styles.worldTitle}>
                 {world.name}
               </Text>
-              <Text style={styles.modeLabel}>CREATIVE</Text>
+              <Text style={styles.modeLabel}>
+                {match ? (guest ? 'GUEST' : 'HOST') : 'CREATIVE'}
+              </Text>
             </View>
             <Coordinates initial={world} ref={updateCoordinates} />
             <Pressable
@@ -546,7 +600,7 @@ export function GameScreen({
               </View>
             </View>
 
-            <View style={styles.rightControls}>
+            <View style={[styles.rightControls, { marginRight: -actionEdgeOffset }]}>
               <View style={styles.blockActions}>
                 <GestureDetector gesture={attackGesture}>
                   <View
@@ -604,11 +658,14 @@ export function GameScreen({
                   <View
                     accessible
                     accessibilityRole="button"
-                    accessibilityLabel="Place"
+                    accessibilityLabel={placeAction}
+                    onAccessibilityTap={() => send?.(placeBlock, placeAction !== 'Place')}
                     style={styles.actionButton}
                   >
-                    <Text style={styles.actionLabel}>▦</Text>
-                    <Text style={styles.actionCaption}>PLACE</Text>
+                    <Text style={styles.actionLabel}>
+                      {placeAction === 'Place' ? '▦' : placeAction === 'Open' ? '↔' : '→←'}
+                    </Text>
+                    <Text style={styles.actionCaption}>{placeAction.toUpperCase()}</Text>
                   </View>
                 </GestureDetector>
               </View>
@@ -653,10 +710,14 @@ export function GameScreen({
         {paused && !error ? (
           <View style={styles.pauseOverlay}>
             <View style={styles.pauseCard}>
-              <Text style={styles.pauseKicker}>GAME PAUSED</Text>
+              <Text style={styles.pauseKicker}>{match ? 'MULTIPLAYER' : 'GAME PAUSED'}</Text>
               <Text style={styles.pauseTitle}>{world.name}</Text>
               <Text style={styles.pauseDescription}>
-                Your world is saved automatically on this device.
+                {guest
+                  ? 'Changes are saved on the host’s device.'
+                  : match
+                    ? 'The world keeps running. Leaving ends the session.'
+                    : 'Your world is saved automatically on this device.'}
               </Text>
               <Pressable onPress={() => setPaused(false)} style={styles.resumeButton}>
                 <Text style={styles.resumeText}>Resume Game</Text>
@@ -715,12 +776,16 @@ const styles = StyleSheet.create({
   },
   coords: {
     marginLeft: 'auto',
-    paddingVertical: 7,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
     paddingHorizontal: 10,
     backgroundColor: 'rgba(17,23,28,0.65)',
     borderWidth: 1,
     borderColor: 'rgba(229,235,224,0.28)',
   },
+  coordsCollapsed: { width: 44 },
+  planetIcon: { width: 24, height: 24 },
   coordsText: {
     color: '#e3ead8',
     fontSize: 10,
@@ -770,7 +835,8 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     justifyContent: 'space-between',
     minHeight: 105,
-    marginHorizontal: -10,
+    // Keep 6 points of clearance in addition to the native safe-area insets.
+    marginHorizontal: -12,
     gap: 6,
   },
   leftControls: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, minWidth: 164 },
@@ -863,13 +929,12 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   slotIndexSelected: { color: '#fff7bf' },
-  blockActions: { gap: 14 },
+  blockActions: { gap: 12 },
   rightControls: {
-    minWidth: 164,
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'flex-end',
-    gap: 14,
+    gap: 12,
   },
   actionButton: {
     minWidth: 52,

@@ -1,3 +1,4 @@
+import type { Actor } from './multiplayer.ts';
 import { Block, isSolid, WORLD_SIZE, WORLD_HEIGHT, type PlayerPose } from '../domain/blocks.ts';
 import type { VoxelWorld } from '../domain/terrain.ts';
 
@@ -91,6 +92,9 @@ export class Animals {
 
   private plans = 0;
   onSound: Voice = () => {};
+  onRemoteSound: Voice = () => {};
+  private listener: PlayerPose | undefined;
+  private remoteListener: PlayerPose | undefined;
   onDeath: (animal: Animal, drops: readonly string[]) => void = () => {};
   onDust: (animal: Animal) => void = () => {};
   constructor(
@@ -218,8 +222,13 @@ export class Animals {
   }
 
   private voice(a: Animal, sound: Sound) {
-    const gain = Math.max(0, 1 - a.distance / limits.near);
-    if (gain > 0.03) this.onSound(a.kind, sound, gain * gain);
+    const play = (p: PlayerPose | undefined, emit: Voice) => {
+      if (!p) return;
+      const gain = 1 - Math.hypot(a.x - p.x, a.y - p.y, a.z - p.z) / limits.near;
+      if (gain > 0.03) emit(a.kind, sound, gain * gain);
+    };
+    play(this.listener, this.onSound);
+    play(this.remoteListener, this.onRemoteSound);
   }
 
   hit(a: Animal, player?: PlayerPose) {
@@ -508,11 +517,47 @@ export class Animals {
     }
   }
 
-  tick(dt: number, player: PlayerPose) {
+  nearby(player: PlayerPose): Actor[] {
+    return this.all
+      .filter((a) => distance(a, player) < 40)
+      .map(({ kind, x, y, z, yaw, hp, phase, gait, head, jump, fall, grazing, flash, lift }) => ({
+        kind,
+        x,
+        y,
+        z,
+        yaw,
+        hp,
+        phase,
+        gait,
+        head,
+        jump,
+        fall,
+        grazing,
+        flash,
+        lift,
+      }));
+  }
+  sync(actors: Actor[], player: PlayerPose) {
+    this.all = actors.map((a) => ({
+      ...wake({ ...a, herd: 0, recovery: 0 }),
+      ...a,
+      distance: distance(a, player),
+    }));
+    this.active = this.all;
+  }
+
+  tick(dt: number, player: PlayerPose, other?: PlayerPose) {
+    this.listener = player;
+    this.remoteListener = other;
     this.refresh -= dt;
     if (this.refresh <= 0) {
       this.active = this.all.filter((a) => {
         a.distance = Math.hypot(a.x - player.x, a.z - player.z, a.y - player.y);
+        if (other)
+          a.distance = Math.min(
+            a.distance,
+            Math.hypot(a.x - other.x, a.z - other.z, a.y - other.y),
+          );
         return a.distance <= limits.far;
       });
       this.active.sort((a, b) => a.distance - b.distance);
@@ -526,7 +571,12 @@ export class Animals {
       const detailed = i < limits.detailed && a.distance <= limits.near;
       a.elapsed += dt;
       if (!detailed && a.elapsed < 0.2) continue;
-      this.update(a, a.elapsed, player, detailed);
+      this.update(
+        a,
+        a.elapsed,
+        other && distance(a, other) < distance(a, player) ? other : player,
+        detailed,
+      );
       a.elapsed = 0;
     }
   }

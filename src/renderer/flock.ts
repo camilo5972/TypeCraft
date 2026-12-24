@@ -1,15 +1,34 @@
+import type { PlayerPose } from '../domain/blocks.ts';
 import { pigParts } from './pig.ts';
 import { chickenParts } from './chicken.ts';
 import { d, tgpu, std, type TgpuRoot, type TgpuRenderPass, type TgpuUniform } from 'typegpu';
 import { sheepParts } from '../domain/sheep.ts';
-import { sheepTile } from './atlas.ts';
+import { sheepTile, RED_TILE, GOLD_TILE, EYE_TILE, WOOL_TILE, HOOF_TILE } from './atlas.ts';
 import { FACES, TRIANGLE_ORDER, UVS } from './terrainMesh.ts';
 import { limits, type Animal } from '../game/animals.ts';
 
+// A red expedition jacket, gold helmet and a dark visor, in sixteenths of a block.
+const explorer = [
+  [4, 10, 6, 12, 21, 10, 0, RED_TILE],
+  [4, 10, 5.9, 12, 12, 10.1, 0, EYE_TILE],
+  [4, 21, 4, 12, 29, 12, 0, GOLD_TILE],
+  [4.5, 23, 12, 11.5, 26, 12.3, 0, EYE_TILE],
+  [5, 25, 12.3, 7, 26, 12.4, 0, WOOL_TILE],
+  [5, 13, 4, 11, 20, 6, 0, HOOF_TILE],
+  [1, 12, 6, 4, 21, 10, 0, RED_TILE],
+  [12, 12, 6, 15, 21, 10, 0, RED_TILE],
+  [1, 10, 6, 4, 12, 10, 0, GOLD_TILE],
+  [12, 10, 6, 15, 12, 10, 0, GOLD_TILE],
+  [4, 2, 6, 7.9, 10, 10, 0, HOOF_TILE],
+  [8.1, 2, 6, 12, 10, 10, 0, HOOF_TILE],
+  [4, 0, 6, 7.9, 2, 11, 0, EYE_TILE],
+  [8.1, 0, 6, 12, 2, 11, 0, EYE_TILE],
+] as const;
 const models = [
   { kind: 'sheep', parts: sheepParts, stride: 1 },
   { kind: 'chicken', parts: chickenParts, stride: 1.5 },
   { kind: 'pig', parts: pigParts, stride: 0.9 },
+  { kind: 'player', parts: explorer, stride: 1 },
 ] as const;
 function model() {
   const data: number[] = [];
@@ -62,8 +81,8 @@ export function createFlock(
   }));
   const mesh = root.createBuffer(shape.schemaForCount(data.length / 8)).$usage('vertex');
   root.device.queue.writeBuffer(mesh.buffer, 0, data);
-  const actors = root.createBuffer(layout.schemaForCount(limits.population)).$usage('vertex');
-  const records = new Float32Array(limits.population * 12);
+  const actors = root.createBuffer(layout.schemaForCount(limits.population + 1)).$usage('vertex');
+  const records = new Float32Array((limits.population + 1) * 12);
   const vertex = tgpu.vertexFn({
     in: { local: d.vec4f, material: d.vec4f, pose: d.vec4f, motion: d.vec4f, expression: d.vec4f },
     out: { position: d.builtin.position, uv: d.vec2f, shade: d.vec3f, blink: d.f32 },
@@ -135,15 +154,37 @@ export function createFlock(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     primitive: { cullMode: 'back' },
   });
+  let display: PlayerPose | undefined;
   return {
-    draw(pass: TgpuRenderPass, animals: Animal[], brightness: number) {
+    draw(
+      pass: TgpuRenderPass,
+      animals: Animal[],
+      brightness: number,
+      other: PlayerPose | undefined,
+      dt: number,
+    ) {
       let n = 0;
       for (const batch of batches) {
         const { kind, stride } = batch;
         batch.count = 0;
+        if (kind === 'player') {
+          if (!other) {
+            display = undefined;
+            continue;
+          }
+          display ??= { ...other };
+          const blend = 1 - Math.exp(-dt * 20);
+          for (const axis of ['x', 'y', 'z'] as const)
+            display[axis] += (other[axis] - display[axis]) * blend;
+          const { x, y, z } = display;
+          batch.count = 1;
+          records.set([x, y, z, Math.PI - other.yaw, 0, 0, 0, 0, 0, 0, 0, brightness], n);
+          n += 12;
+          continue;
+        }
         for (const a of animals) {
           if (a.kind !== kind) continue;
-          if (a.hp <= 0 || a.distance > 36 || n >= records.length) continue;
+          if (a.hp <= 0 || a.distance > 36 || n >= limits.population * 12) continue;
           batch.count++;
           records[n++] = a.x;
           records[n++] = a.y + a.lift;

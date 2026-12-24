@@ -1,3 +1,4 @@
+import type { Packet, Role } from './game/multiplayer.ts';
 import { createFlock } from './renderer/flock.ts';
 import { species, type Voice } from './game/animals.ts';
 import { createSky } from './renderer/sky.ts';
@@ -28,6 +29,8 @@ import {
 } from './renderer/terrainMesh.ts';
 
 export interface SceneOptions {
+  role: Role | undefined;
+  onPacket: (packet: Packet) => void;
   animals: string | undefined;
   worldId: string;
   seed: number;
@@ -37,6 +40,7 @@ export interface SceneOptions {
   chunks: readonly PersistedChunkEdits[];
   player: PlayerPose;
   onTerrainReady: () => void;
+  onPlaceAction: (action: ReturnType<GameSimulation['placeAction']>) => void;
   onBlockBroken: () => void;
   onAnimalSound: Voice;
   onLavaPulse: () => void;
@@ -60,8 +64,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
   const game = new GameSimulation(
     world,
     options.hasStarted ? options.player : undefined,
-    options.animals,
+    options.role === 'guest' ? '{"version":2,"animals":[]}' : options.animals,
   );
+  if (options.role) game.connect(options.role, options.onPacket);
   let centerChunkX = Math.floor(game.pose.x / 16);
   let centerChunkZ = Math.floor(game.pose.z / 16);
 
@@ -227,6 +232,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
 
   const damageOpacity = root.createUniform(d.f32, 0);
   const pulsePeriod = 0.85;
+  let action: ReturnType<GameSimulation['placeAction']> = 'Place';
+  let actionTimer = 0;
   let contactTime: number | undefined;
   let damageAlpha = 0;
   const damageFragment = tgpu.fragmentFn({
@@ -583,18 +590,33 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
         if (visibleChunks.size < initialCount) return;
       }
       const changes = game.tick(starting ? 0 : frame.dt);
+      actionTimer -= frame.dt;
+      if (actionTimer <= 0 || changes.edits.length) {
+        actionTimer = 0.08;
+        const current = game.placeAction();
+        if (current !== action) {
+          action = current;
+          options.onPlaceAction(action);
+        }
+      }
       torchPhase = (torchPhase + (frame.dt * 2 * Math.PI) / 1.6) % (2 * Math.PI);
       liquidTime = (liquidTime + frame.dt) % 24;
       liquidPhase.write((liquidTime * Math.PI) / 12);
       torchIntensity.write(1 + 0.32 * Math.sin(torchPhase));
       if (changes.chunks.length > 0) {
-        for (const dirty of changes.chunks) {
-          const [chunkX, chunkZ] = dirty.split(',').map(Number);
-          const snapshot = world.exportChunk(chunkX, chunkZ);
-          options.onChunkEdits(snapshot);
-        }
+        if (options.role !== 'guest')
+          for (const dirty of changes.chunks) {
+            const [chunkX, chunkZ] = dirty.split(',').map(Number);
+            const snapshot = world.exportChunk(chunkX, chunkZ);
+            options.onChunkEdits(snapshot);
+          }
         // A support block and its attached torch can break together.
-        if (changes.edits.some((edit) => edit.block === Block.Air)) options.onBlockBroken();
+        if (
+          changes.edits.some(
+            (edit) => edit.block === Block.Air && edit.byGuest === (options.role === 'guest'),
+          )
+        )
+          options.onBlockBroken();
         for (const edit of changes.edits) {
           if (edit.block === Block.Air) particles.emit(edit.x, edit.y, edit.z, edit.previous);
         }
@@ -644,7 +666,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Sce
           }
         }
       }
-      flock.draw(pass, game.animals.active, dungeon ? 0.68 : 1);
+      flock.draw(pass, game.animals.active, dungeon ? 0.68 : 1, game.other, frame.dt);
       const count = particles.update(frame.dt, projection[0], projection[5]);
       if (count > 0) {
         root.device.queue.writeBuffer(particleBuffer.buffer, 0, particles.vertices, 0, count * 8);
