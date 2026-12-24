@@ -20,7 +20,31 @@ export const WOOD_TILE = 22,
 export const PINK_TILE = 24,
   SNOUT_TILE = 25,
   HOOF_TILE = 26;
-export const ATLAS_HEIGHT = TILE * HOOF_TILE;
+// Model tiles use sixteenth-block coordinates, unlike terrain logs and lava.
+export const BARK_TILE = 27,
+  END_TILE = 28,
+  FLAME_TILE = 29;
+export const ATLAS_HEIGHT = TILE * FLAME_TILE;
+
+const flame = [
+  '........r.......',
+  '.......rr.......',
+  '......ror.......',
+  '......roor..r...',
+  '...r..roor..r...',
+  '...r.rooyr.ro...',
+  '...orrooyorro...',
+  '..rooooyyooyor..',
+  '..royoywyoyyor..',
+  '.rooyyywwyyyorr.',
+  '.royyywwwwyyyyr.',
+  '.royywwwwwwyyor.',
+  '..roywwwwwwyor..',
+  '...royyyyyyor...',
+  '....rooooor.....',
+  '.....rrrrr......',
+];
+const fireColors: Record<string, number> = { r: 0xff4910, o: 0xff9410, y: 0xffeb32, w: 0xffffdb };
 
 export function sheepTile(part: number, normalZ: number) {
   if (part === 1 && normalZ === 1) return FACE_TILE;
@@ -43,6 +67,12 @@ export function tileFor(block: number, vertical: number) {
 // Small repeating motifs keep the pixel clusters coherent across seams.
 const grain = [0, 3, 1, 5, 2, 6, 4, 1, 3, 0, 5, 4, 2, 1, 6, 3];
 function texel(tile: number, x: number, y: number) {
+  if (tile === FLAME_TILE) return fireColors[flame[y][x]] ?? 0;
+  if (tile === END_TILE) tile = RINGS;
+  if (tile === BARK_TILE) {
+    if (y < 2 || y > 13) return 0x48251b;
+    return [0x703721, 0x99512b, 0xbd713b, 0x864022][(grain[y] + (x >> 3)) % 4];
+  }
   if (tile === WOOD_TILE) tile = Block.Planks;
   if (tile === PANE_TILE) tile = Block.Glass;
   const fine = grain[(x * 5 + grain[y] * 3 + y) & 15];

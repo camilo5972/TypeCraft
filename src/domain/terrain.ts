@@ -368,7 +368,7 @@ export class VoxelWorld {
         y < WORLD_HEIGHT &&
         Number.isInteger(block) &&
         block >= Block.Air &&
-        block <= Block.LadderWest
+        (block <= Block.LadderWest || block === Block.Campfire)
       ) {
         this.edits.set(this.key(originX + x, y, originZ + z), block as BlockId);
       }

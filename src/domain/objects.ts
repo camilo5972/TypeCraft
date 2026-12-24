@@ -8,12 +8,20 @@ export type Part = readonly [
   number,
   number,
   number,
-  ('glass' | 'metal' | undefined)?,
+  ('glass' | 'metal' | 'log' | 'fire' | undefined)?,
 ];
 export const models: Record<number, Part[]> = {};
 function swap([x, y, z, X, Y, Z, m]: Part): Part {
   return [z, y, x, Z, Y, X, m];
 }
+models[Block.Campfire] = [
+  [1, 0, 2, 15, 3, 5, 'log'],
+  [1, 0, 11, 15, 3, 14, 'log'],
+  [2, 3, 1, 5, 6, 15, 'log'],
+  [11, 3, 1, 14, 6, 15, 'log'],
+  [1, 4, 7, 15, 16, 9, 'fire'],
+  [7, 4, 1, 9, 16, 15, 'fire'],
+];
 const windowParts: Part[] = [
   [0, 0, 6, 2, 16, 10],
   [14, 0, 6, 16, 16, 10],
@@ -33,6 +41,7 @@ export function doorBase(id: number) {
 export function toggleDoor(id: number) {
   return id >= Block.OpenDoor ? id - 4 : id + 4;
 }
+const mirrored: Record<number, Part[]> = {};
 for (let id: number = Block.Door; id <= Block.OpenDoorTopX; id++) {
   const upper = doorBase(id) !== id;
   const parts: Part[] = [
@@ -65,7 +74,10 @@ for (let id: number = Block.Door; id <= Block.OpenDoorTopX; id++) {
           X,
           m,
         ]);
-  models[id] = (id - Block.Door) % 2 ? panel.map(swap) : panel;
+  const across = (id - Block.Door) % 2;
+  models[id] = across ? panel.map(swap) : panel;
+  const opposite = panel.map(([x, y, z, X, Y, Z, m]): Part => [16 - X, y, z, 16 - x, Y, Z, m]);
+  mirrored[id] = across ? opposite.map(swap) : opposite;
 }
 // Direction points from the ladder to its supporting wall.
 export const walls = [
@@ -103,4 +115,16 @@ export function fenceParts(at: (dx: number, dz: number) => number) {
     if (isSolid(b) || isDoor(b)) mask |= 1 << i;
   });
   return fences[mask];
+}
+
+// The positive-side leaf hinges on the outer edge, including in existing worlds.
+export function doorAxis(id: number) {
+  return (id - Block.Door) % 2 ? ([0, 1] as const) : ([1, 0] as const);
+}
+export function doorModel(id: number, at: (dx: number, dz: number) => number) {
+  const [dx, dz] = doorAxis(id);
+  const left = at(-dx, -dz);
+  return isDoor(left) && (left - Block.Door) % 4 === (id - Block.Door) % 4
+    ? mirrored[id]
+    : models[id];
 }

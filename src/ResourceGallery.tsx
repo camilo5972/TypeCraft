@@ -22,6 +22,7 @@ const ICONS: Partial<Record<BlockId, number>> = {
   [Block.Fence]: require('../assets/blocks/19.png'),
   [Block.Window]: require('../assets/blocks/20.png'),
   [Block.Door]: require('../assets/blocks/22.png'),
+  [Block.Campfire]: require('../assets/blocks/35.png'),
   [Block.Ladder]: require('../assets/blocks/30.png'),
 };
 
@@ -110,13 +111,15 @@ export function ResourceGallery({ favorites, selected, onSelect, onAssign, onClo
             </View>
             {current === 'Objects' && (
               <Text style={styles.description}>
-                {choice === Block.Door
-                  ? 'Leave two blocks free. Aim at the door and tap Place to open or close it.'
-                  : choice === Block.Ladder
-                    ? 'Mount on a wall. Move into the ladder to climb. Release to slide down.'
-                    : choice === Block.Window
-                      ? 'Place in a wall opening. Face the window as you build.'
-                      : 'Place fences side by side to connect them and keep animals in.'}
+                {choice === Block.Campfire
+                  ? 'Place on solid ground to light up the area.'
+                  : choice === Block.Door
+                    ? 'Leave two blocks free. Aim at either door and tap Open or Close.'
+                    : choice === Block.Ladder
+                      ? 'Mount on a wall. Move into the ladder to climb. Release to slide down.'
+                      : choice === Block.Window
+                        ? 'Place in a wall opening. Face the window as you build.'
+                        : 'Place fences side by side to connect them and keep animals in.'}
               </Text>
             )}
             {current === 'Animals' && (

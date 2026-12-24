@@ -23,6 +23,7 @@ export const Block = {
   Sheep: 17,
   Chicken: 18,
   Pig: 34,
+  Campfire: 35,
   Fence: 19,
   Window: 20,
   WindowX: 21,
@@ -63,7 +64,13 @@ export const RESOURCES: readonly BlockId[] = [
 
 export const ANIMALS: readonly BlockId[] = [Block.Sheep, Block.Chicken, Block.Pig];
 
-export const OBJECTS: readonly BlockId[] = [Block.Fence, Block.Door, Block.Window, Block.Ladder];
+export const OBJECTS: readonly BlockId[] = [
+  Block.Fence,
+  Block.Door,
+  Block.Window,
+  Block.Ladder,
+  Block.Campfire,
+];
 export function isDoor(block: number) {
   return block >= Block.Door && block <= Block.OpenDoorTopX;
 }
@@ -80,6 +87,7 @@ export function isSolid(block: number) {
     !isLadder(block) &&
     !(isDoor(block) && block >= Block.OpenDoor) &&
     !isTorch(block) &&
+    block !== Block.Campfire &&
     block !== Block.Water &&
     block !== Block.Lava &&
     block !== Block.Sheep &&
@@ -109,6 +117,7 @@ export const BLOCK_NAMES: Record<BlockId, string> = {
   [Block.Sheep]: 'Sheep',
   [Block.Chicken]: 'Chicken',
   [Block.Pig]: 'Pig',
+  [Block.Campfire]: 'Campfire',
   [Block.Fence]: 'Fence',
   [Block.Window]: 'Window',
   [Block.WindowX]: 'Window',

@@ -1,10 +1,23 @@
-import { models, fenceParts } from '../domain/objects.ts';
+import { doorModel, models, fenceParts } from '../domain/objects.ts';
 import { torchParts } from '../domain/torches.ts';
-import { WOOD_TILE, PANE_TILE, GOLD_TILE, BRACKET_TILE, tileFor } from './atlas.ts';
-import { Block, isSolid, isTorch, CHUNK_SIZE, WORLD_HEIGHT } from '../domain/blocks.ts';
+import {
+  BARK_TILE,
+  END_TILE,
+  FLAME_TILE,
+  WOOD_TILE,
+  PANE_TILE,
+  GOLD_TILE,
+  BRACKET_TILE,
+  tileFor,
+} from './atlas.ts';
+import { Block, isDoor, isSolid, isTorch, CHUNK_SIZE, WORLD_HEIGHT } from '../domain/blocks.ts';
 import { VoxelWorld } from '../domain/terrain.ts';
 
 export const TORCH_RANGE = 6;
+
+function emitsLight(id: number) {
+  return id === Block.Campfire || isTorch(id);
+}
 
 // Multi-source flood fill through open cells. The strongest light reaches each cell first.
 function opaque(id: number) {
@@ -14,7 +27,7 @@ function torchLight(blocks: Uint8Array, width: number, height: number) {
   const light = new Uint8Array(blocks.length);
   const queue: number[] = [];
   for (let i = 0; i < blocks.length; i++) {
-    if (isTorch(blocks[i])) {
+    if (emitsLight(blocks[i])) {
       light[i] = TORCH_RANGE;
       queue.push(i);
     }
@@ -241,7 +254,12 @@ export function* generateTerrainMesh(
         const object =
           block === Block.Fence
             ? fenceParts((dx, dz) => blocks[index(x + padding + dx, y + 1, z + padding + dz)])
-            : models[block];
+            : isDoor(block)
+              ? doorModel(
+                  block,
+                  (dx, dz) => blocks[index(x + padding + dx, y + 1, z + padding + dz)],
+                )
+              : models[block];
         const parts = object ?? torchParts[block];
         for (let partIndex = 0; partIndex < (parts?.length ?? 1); partIndex++) {
           const bounds = parts?.[partIndex];
@@ -253,12 +271,21 @@ export function* generateTerrainMesh(
             if (!bounds && !isTorch(neighbour) && (neighbour === block || opaque(neighbour)))
               continue;
             const material = object?.[partIndex][6];
+            // Only draw the wide faces of the two intersecting flame panels.
+            const alongX = bounds && bounds[3] - bounds[0] > bounds[5] - bounds[2];
+            if (material === 'fire' && !(alongX ? nz : nx)) continue;
             const tile = object
-              ? material === 'glass'
-                ? PANE_TILE
-                : material === 'metal'
-                  ? GOLD_TILE
-                  : WOOD_TILE
+              ? material === 'fire'
+                ? FLAME_TILE
+                : material === 'log'
+                  ? (alongX ? nx : nz)
+                    ? END_TILE
+                    : BARK_TILE
+                  : material === 'glass'
+                    ? PANE_TILE
+                    : material === 'metal'
+                      ? GOLD_TILE
+                      : WOOD_TILE
               : partIndex === 0
                 ? tileFor(block, ny)
                 : BRACKET_TILE;
@@ -297,7 +324,9 @@ export function* generateTerrainMesh(
               // Warm the vertices shared with a torch, including across chunk edges.
               const edgeA = (nx ? corner[2] : corner[0]) ? a : -a;
               const edgeB = (ny ? corner[2] : corner[1]) ? b : -b;
-              if (light) {
+              if (block === Block.Campfire && material !== 'log') {
+                bytes[cursor + 11] = 127;
+              } else if (light) {
                 const level =
                   light[outside] +
                   light[outside + edgeA] +
@@ -307,10 +336,10 @@ export function* generateTerrainMesh(
                   127 * (isTorch(block) ? 1 : level / (4 * TORCH_RANGE)),
                 );
               } else if (
-                isTorch(neighbour) ||
-                isTorch(blocks[outside + edgeA]) ||
-                isTorch(blocks[outside + edgeB]) ||
-                isTorch(blocks[outside + edgeA + edgeB])
+                emitsLight(neighbour) ||
+                emitsLight(blocks[outside + edgeA]) ||
+                emitsLight(blocks[outside + edgeB]) ||
+                emitsLight(blocks[outside + edgeA + edgeB])
               ) {
                 bytes[cursor + 11] = 127;
               }
