@@ -1,12 +1,16 @@
 {
   "expo": {
     "name": "TypeCraft",
+    "scheme": "typecraft",
     "slug": "react-native-typegpu-minecraft",
     "version": "0.1.0",
     "orientation": "landscape",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "dev.typegpu.minecraft"
+      "bundleIdentifier": "dev.typegpu.minecraft",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Connect directly to another TypeCraft player on your Wi-Fi network."
+      }
     },
     "android": {
       "package": "dev.typegpu.minecraft",
@@ -18,12 +22,28 @@
     "plugins": [
       "react-native-webgpu",
       [
+        "expo-camera",
+        {
+          "cameraPermission": "Scan a TypeCraft invite to join a multiplayer world.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": true
+        }
+      ],
+      [
         "expo-splash-screen",
         {
           "backgroundColor": "#10191e",
           "image": "./assets/launch-cabin.png",
           "imageWidth": 156,
           "resizeMode": "contain"
+        }
+      ],
+      [
+        "expo-bare-kit",
+        {
+          "ios": { "engine": "javascriptcore" },
+          "workers": ["peer.js"]
         }
       ]
     ],
