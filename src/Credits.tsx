@@ -11,7 +11,7 @@ const credits: { title: string; description: string; links?: [string, string][] 
   {
     title: 'Peer-to-peer multiplayer',
     description:
-      'Holepunch’s Bare runtime runs the networking code through React Native Bare Kit and Expo Bare Kit. HyperDHT helps players connect online. Wi-Fi only uses bare-net and Hyperswarm Secret Stream. Gameplay travels directly between the two devices.',
+      'Holepunch’s Bare runtime runs the networking code through React Native Bare Kit and Expo Bare Kit. HyperDHT helps players connect online. Wi-Fi only uses bare-net and Hyperswarm Secret Stream. Gameplay travels directly between the host and each guest.',
     links: [
       ['Holepunch', 'https://github.com/holepunchto'],
       ['React Native Bare Kit', 'https://github.com/holepunchto/react-native-bare-kit'],

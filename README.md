@@ -1,6 +1,6 @@
 # TypeCraft
 
-**TypeCraft** is a first-person creative voxel sandbox for iOS and Android, built with React Native, TypeScript and TypeGPU Kit. Build offline or invite one friend to explore and edit a saved world together. The host’s phone runs the shared world and keeps the save.
+**TypeCraft** is a first-person creative voxel sandbox for iOS and Android, built with React Native, TypeScript and TypeGPU Kit. Build offline or invite up to three friends to explore and edit a saved world together. The host’s phone runs the shared world and keeps the save.
 
 ![A first-person view panning across a grassy ridge and jumping above the valley](docs/media/gameplay.gif)
 
@@ -47,13 +47,18 @@ The eight hotbar slots draw from [three resource categories](src/domain/blocks.t
 - **Objects** — Connect wooden fences to enclose animals, fit windows into walls, leave two blocks free for doors and place campfires on solid ground. Mount ladders on walls, move into them to climb and release to slide down.
 - **Animals** — Place sheep, chickens and pigs on solid ground. Nearby animals wander, graze, react to threats and recover health over time. Distant animals pause simulation. Calls and movement sounds fade with distance. See [animal behavior](src/game/animals.ts) and [audio](src/game/voices.ts).
 
-## Two-player multiplayer
+## Multiplayer for 2–4 players
+
+Choose **Set nickname** on the home screen to save a name on this device for all worlds. Tap your name to edit your profile. Choose Forge Miner, Forest Scout or Crystal Guardian and tap **Save**. The skin is saved with your nickname and shared when joining a room. Clear the nickname to restore its default. Other players see your nickname in the lobby and above your avatar. Duplicate names get a temporary slot number.
 
 ### Host a world
 
 1. Open **Multiplayer → Host world**. Choose **Online** for different networks or **Wi-Fi only** for a shared local network.
-2. Tap **Host** beside a saved world. Keep TypeCraft open on both devices.
-3. Show the QR code, choose **Share invite** to send a private link or use **Show code** for manual entry. Share only with someone you trust. Whoever uses the invite first can edit your world.
+2. Tap **Host** beside a saved world. Keep TypeCraft open on every device.
+3. Show the QR code, choose **Share invite** to send a private link or use **Show code** for manual entry. Use the same private invite for all three guests. Anyone with the invite can join an open slot and edit your world.
+4. Check the lobby roster and tap **Start game** when everyone is ready. You can start with one to three guests. Joining closes at start. The host waits for each connected guest to acknowledge the world snapshot before play begins.
+
+Use the same version on all devices. The new TC3 room invitations are incompatible with older two-player builds.
 
 ### Join a friend
 
@@ -70,9 +75,11 @@ There is **no dedicated game server**. [React Native Bare Kit](https://github.co
 | Online     | [HyperDHT](https://github.com/holepunchto/hyperdht) uses public peers for discovery and UDP hole punching. Gameplay goes directly between phones. No gameplay relay is configured. | Carrier NAT or firewalls can prevent a direct connection. Try switching hosts or changing networks.                                 |
 | Wi-Fi only | The guest connects to the host’s private IPv4 address on TCP port 42816 using bare-net and Hyperswarm Secret Stream. This path skips public discovery.                             | Allow local network access, connect both phones to the same private Wi-Fi and check that the network allows devices to communicate. |
 
-[Match.ts](src/Match.ts) transfers the starting world in chunks, with an **8 MiB limit** on the serialized snapshot. Both phones regenerate the base terrain from its seed. The host processes shared actions, runs animal AI and saves edits. The guest’s copy stays in memory. The [multiplayer protocol](src/game/multiplayer.ts) carries player poses, building and attack actions, door changes, terrain edits, animal state and sound events.
+[Match.ts](src/Match.ts) transfers the starting world in chunks, with an **8 MiB limit** on the serialized snapshot. All phones regenerate the base terrain from its seed. The host processes shared actions, runs animal AI and saves edits. The guest’s copy stays in memory. The [multiplayer protocol](src/game/multiplayer.ts) carries player poses, building and attack actions, door changes, terrain edits, animal state and sound events.
 
-Opening the pause menu keeps the shared world running. If the guest leaves, the host can continue solo. If the host leaves, the session ends for both players. Create a fresh invite after a disconnect.
+Opening the pause menu keeps the shared world running. Guests can leave independently. The host can continue solo. If the host leaves, the session ends for everyone. To rejoin after launch, create a new room.
+
+The host maintains one direct stream per guest. Shared poses and edits are serialized once per update. Animal updates are filtered by proximity for each listener. Remote avatars are batched by skin. Run `node scripts/skins.mjs` to regenerate the profile previews from the voxel models. The default capacity is set by `MAX_PLAYERS` in [multiplayer.ts](src/game/multiplayer.ts). Raising it requires matching builds and device benchmarks, especially for host upload, frame time and battery use.
 
 ## Rendering and storage
 
@@ -113,7 +120,7 @@ node tests/multiplayer.cjs
 
 The invite suite checks QR decoding, links, manual codes and invalid input. The simulation suite checks shared movement, host authority, building, doors, animals and disconnection.
 
-On macOS, run `node tests/peer.cjs` on private Wi-Fi or `node tests/peer.cjs --online` to exercise public DHT discovery. Both are local round trips. To verify cross-network play, put one phone on cellular data and the other on Wi-Fi, join an online session, edit a block from each device and reopen the host’s save after leaving.
+On macOS, run `node tests/peer.cjs` on private Wi-Fi or `node tests/peer.cjs --online` to exercise public DHT discovery. Both run multiple local peers with a Node adapter for native IPC. Use `node tests/peer.cjs --eight` for an eight-peer transport test without changing the app limit. To verify cross-network play, put one phone on cellular data and the other on Wi-Fi, join an online session, edit a block from each device and reopen the host’s save after leaving.
 
 ## Credits
 
