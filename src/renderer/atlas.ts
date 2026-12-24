@@ -1,3 +1,4 @@
+import { firstSkinTile, palette } from './skins.ts';
 import { Block, isTorch } from '../domain/blocks.ts';
 
 // One 16px tile per material, followed by turf edges and end grain.
@@ -24,7 +25,7 @@ export const PINK_TILE = 24,
 export const BARK_TILE = 27,
   END_TILE = 28,
   FLAME_TILE = 29;
-export const ATLAS_HEIGHT = TILE * FLAME_TILE;
+export const ATLAS_HEIGHT = TILE * (firstSkinTile + palette.length - 1);
 
 const flame = [
   '........r.......',
@@ -67,6 +68,11 @@ export function tileFor(block: number, vertical: number) {
 // Small repeating motifs keep the pixel clusters coherent across seams.
 const grain = [0, 3, 1, 5, 2, 6, 4, 1, 3, 0, 5, 4, 2, 1, 6, 3];
 function texel(tile: number, x: number, y: number) {
+  if (tile >= firstSkinTile) {
+    const color = palette[tile - firstSkinTile];
+    const shade = grain[(x >> 1) + (((y >> 1) * 3) % 8)];
+    return color - shade * 0x010101;
+  }
   if (tile === FLAME_TILE) return fireColors[flame[y][x]] ?? 0;
   if (tile === END_TILE) tile = RINGS;
   if (tile === BARK_TILE) {
